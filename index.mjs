@@ -15,7 +15,7 @@ const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 const FIVE_HOURS = 5 * 60 * 60_000
 const SEVEN_DAYS = 7 * 24 * 60 * 60_000
 
-// Offline fallback only. The live /api/public/models response is authoritative;
+// Offline fallback only. The live model catalogs are authoritative;
 // these are the official standard (off-peak) USD list rates.
 const FALLBACK = {
   "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash", context: 1_000_000, output: 65_536, input: 0.15, outputPrice: 0.6, cache: 0.003, efforts: ["none", "low", "high", "max"] },
@@ -92,72 +92,68 @@ async function fetchUsage(key) {
   return body
 }
 
-const readJSON = async (url, key) => {
-  const headers = { Accept: "application/json" }
-  if (key) headers.Authorization = `Bearer ${key}`
-  const res = await fetch(url, { headers })
-  if (!res.ok) {
-    const error = new Error(`OpenKodo model list failed (${res.status})`)
-    error.status = res.status
-    throw error
-  }
-  return res.json()
+async function fetchModelList(url, headers, signal) {
+  const res = await fetch(url, { headers, signal })
+  if (!res.ok) throw new Error(`OpenKodo model list failed (${res.status})`)
+  const body = await res.json()
+  const models = body?.data ?? body?.models
+  if (!Array.isArray(models)) throw new Error("OpenKodo model list was not valid")
+  return models.filter(m => typeof (m?.code || m?.id) === "string" && (m.code || m.id).trim())
 }
 
-async function fetchModels(key = sessionKey) {
-  // The public catalog is the only source with prices; the authenticated
-  // descriptor is the only source with reasoning.efforts. Read both and
-  // merge by model code.
-  let descriptor = null
-  let catalog = null
-  if (key) {
-    try {
-      descriptor = await readJSON(`${BASE}/models`, key)
-    } catch {}
-  }
-  try {
-    catalog = await readJSON(PUBLIC_MODELS)
-  } catch {}
-
-  const prices = new Map((catalog?.models ?? []).map((m) => [m.code, m]))
+async function fetchModels(key, signal) {
+  // The account list supplies efforts and available IDs. The public catalog
+  // supplies prices and limits even when /v1/models only gives descriptors.
+  const [accountResult, publicResult] = await Promise.allSettled([
+    key
+      ? fetchModelList(`${BASE}/models`, { Authorization: `Bearer ${key}`, Accept: "application/json" }, signal)
+      : Promise.resolve([]),
+    fetchModelList(PUBLIC_MODELS, { Accept: "application/json" }, signal),
+  ])
+  const account = accountResult.status === "fulfilled" ? accountResult.value : []
+  const catalog = publicResult.status === "fulfilled" ? publicResult.value : []
+  const byID = new Map(catalog.map(m => [m.code || m.id, m]))
+  const models = account.length ? account : catalog
+  if (!models.length) throw new Error("OpenKodo model list was empty or unavailable")
   const out = {}
-
-  const descriptorModels = descriptor?.data ?? descriptor?.models ?? []
-  for (const m of descriptorModels) {
-    const code = m?.id ?? m?.code
-    if (!code) continue
-    const price = prices.get(code) ?? {}
-    out[code] = modelRecord({
-      name: m.name || price.name || code,
-      context: m.context_length ?? m.limit?.context ?? price.context_window,
-      output: m.max_completion_tokens ?? m.max_output_tokens ?? price.max_output,
-      // Show the standard (off-peak) rate the gateway charges most of the
-      // day, not the peak rate stored in the primary columns.
-      input: Number(price.offpeak_input_price_micros_per_mtok || price.input_price_micros_per_mtok || 0) / 1_000_000,
-      outputPrice: Number(price.offpeak_output_price_micros_per_mtok || price.output_price_micros_per_mtok || 0) / 1_000_000,
-      cache: Number(price.offpeak_cached_input_price_micros_per_mtok || price.cached_input_price_micros_per_mtok || 0) / 1_000_000,
-      efforts: effortsOf(m),
-      inputModalities: modalitiesOf(m),
-      reasoning: m?.reasoning?.supported,
-    })
-  }
-
-  // No authenticated descriptor: still publish the public catalog, with the
-  // coarse `capabilities` tag so the host can show a thinking on/off state.
-  for (const m of catalog?.models ?? []) {
-    if (!m?.code || out[m.code]) continue
-    const caps = Array.isArray(m.capabilities) ? m.capabilities : []
-    out[m.code] = modelRecord({
-      name: m.name || m.code,
-      context: m.context_window || 1_000_000,
-      output: m.max_output || 131_072,
-      input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
-      outputPrice: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
-      cache: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000,
-      efforts: [],
-      inputModalities: ["text"],
-      reasoning: caps.includes("reasoning"),
-    })
+  for (const descriptor of models) {
+    const id = descriptor.code || descriptor.id
+    const m = { ...byID.get(id), ...descriptor }
+    const declared = m.reasoning?.efforts ?? m.reasoning_efforts
+    const efforts = Array.isArray(declared) ? [...new Set(declared.filter(e => typeof e === "string" && e.trim()))] : []
+    const reasoning = efforts.length > 0 || m.reasoning === true || m.reasoning?.supported === true
+      || m.capabilities?.reasoning === true || (Array.isArray(m.capabilities) && m.capabilities.includes("reasoning"))
+    // `limit` is the shape OpenCode/Magpie read. Keep context/output at the
+    // top level too: older OpenCode hosts read those.
+    const context = m.context_length ?? m.limit?.context ?? m.context_window ?? 1_000_000
+    const output = m.max_completion_tokens ?? m.max_output_tokens ?? m.limit?.output ?? m.max_output ?? 131_072
+    const inputModalities = modalitiesOf(m)
+    out[id] = {
+      name: m.name || id,
+      context,
+      output,
+      limit: { context, output },
+      // Config readers use the top-level flag. Model hooks use capabilities.
+      reasoning,
+      capabilities: {
+        reasoning,
+        toolcall: true,
+        attachment: inputModalities.includes("image"),
+        input: Object.fromEntries(["text", "image", "audio", "video", "pdf"].map((k) => [k, inputModalities.includes(k)])),
+        output: { text: true, image: false, audio: false, video: false, pdf: false },
+      },
+      modalities: { input: inputModalities, output: ["text"] },
+      tool_call: true,
+      attachment: inputModalities.includes("image"),
+      ...(efforts.length ? { variants: variantsOf(efforts) } : {}),
+      cost: {
+        // Show the standard (off-peak) rate the gateway charges most of the
+        // day, not the peak rate stored in the primary columns.
+        input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
+        output: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
+        cache: { read: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000 },
+      },
+    }
   }
 
   return Object.keys(out).length ? out : fallbackModels()
@@ -183,9 +179,9 @@ export const OpenKodoAuthPlugin = async () => {
 
   provider: {
     id: ID,
-    async models(provider) {
+    async models(provider, { auth, signal } = {}) {
       try {
-        return await fetchModels(sessionKey)
+        return await fetchModels(keyOf(auth) || sessionKey, signal)
       } catch {
         return provider?.models && Object.keys(provider.models).length ? provider.models : fallbackModels()
       }
