@@ -19,6 +19,25 @@ function stubFetch(payload, status = 200) {
   return calls
 }
 
+// stubRoutes answers each URL separately, which fetchModels needs: the
+// authenticated descriptor carries reasoning efforts, the public catalog
+// carries prices.
+function stubRoutes(routes) {
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const href = String(url)
+    calls.push({ url: href, init })
+    const match = Object.entries(routes).find(([part]) => href.includes(part))
+    const [status, payload] = match ? match[1] : [404, { error: "not found" }]
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => payload,
+    }
+  }
+  return calls
+}
+
 const plugin = async () => (await OpenKodoAuthPlugin())
 const authed = async () => ({ key: KEY })
 
@@ -52,14 +71,34 @@ test("cloud auth: three spend windows plus the request guardrail", async () => {
   const [five, seven, month] = usage.windows
   assert.equal(five.display, "$4.20 / $25.00")
   assert.equal(five.limit, 25)
+  assert.equal(five.amount, 4.2)
+  assert.equal(five.used, 16.8)
+  assert.equal(five.unit, "USD")
+  // Magpie's span is seconds, not milliseconds.
+  assert.equal(five.span, 5 * 60 * 60)
   // Rolling: the oldest 5h spend ages out five hours after it happened.
   assert.equal(five.resetsAt, "2026-11-18T20:00:00.000Z")
 
   assert.equal(seven.display, "$18.90 / $50.00")
+  assert.equal(seven.amount, 18.9)
+  assert.equal(seven.used, 37.8)
+  assert.equal(seven.unit, "USD")
+  assert.equal(seven.span, 7 * 24 * 60 * 60)
   assert.equal(seven.resetsAt, "2026-11-21T09:30:00.000Z")
 
   assert.equal(month.display, "$73.40 left of $100.00")
+  assert.equal(month.amount, 26.6)
+  assert.equal(month.limit, 100)
+  assert.equal(month.used, 26.6)
+  assert.equal(month.unit, "USD")
   assert.equal(month.resetsAt, "2026-12-18T00:00:00.000Z")
+
+  const requests = usage.windows.find((w) => w.name.startsWith("Requests"))
+  assert.equal(requests.amount, 120)
+  assert.equal(requests.limit, 60_000)
+  assert.equal(requests.used, 0.2)
+  assert.equal(requests.unit, "requests")
+  assert.equal(requests.span, 5 * 60 * 60)
 })
 
 test("money is rounded to cents, never raw floating point", async () => {
@@ -101,6 +140,10 @@ test("welcome-credit accounts do not claim a zero-dollar pool", async () => {
   const usage = await p.auth.usage(authed)
   const month = usage.windows.find((w) => w.name === "Month")
   assert.equal(month.display, "$9.95 remaining")
+  assert.equal(month.balance, 9.95)
+  assert.equal(month.unit, "USD")
+  assert.equal(month.used, undefined)
+  assert.equal(month.limit, undefined)
   assert.equal(usage.windows.some((w) => w.name === "5 hours"), false)
 })
 
@@ -164,27 +207,89 @@ test("the provider advertises its icon where the host reads it", async () => {
   assert.equal(p.auth.provider, "openkodo")
 })
 
-test("models map vendor prices into the host's cost shape", async () => {
-  stubFetch({
-    models: [
-      {
-        code: "deepseek-v4.1-flash",
-        name: "DeepSeek V4.1 Flash",
-        context_window: 1_000_000,
-        max_output: 65_536,
-        offpeak_input_price_micros_per_mtok: 150_000,
-        offpeak_output_price_micros_per_mtok: 600_000,
-        offpeak_cached_input_price_micros_per_mtok: 3_000,
-      },
-    ],
+test("models merge the authenticated efforts with the public prices", async () => {
+  const calls = stubRoutes({
+    "/v1/models": [200, {
+      object: "list",
+      data: [
+        {
+          id: "deepseek-v4.1-flash-1017",
+          name: "DeepSeek V4.1 Flash 1017",
+          context_length: 1_000_000,
+          max_completion_tokens: 65_536,
+          reasoning: { supported: true, efforts: ["none", "low", "high", "max"] },
+          architecture: { input_modalities: ["text", "image"] },
+        },
+      ],
+    }],
+    "/api/public/models": [200, {
+      models: [
+        {
+          code: "deepseek-v4.1-flash-1017",
+          name: "DeepSeek V4.1 Flash 1017",
+          context_window: 1_000_000,
+          max_output: 65_536,
+          offpeak_input_price_micros_per_mtok: 150_000,
+          offpeak_output_price_micros_per_mtok: 600_000,
+          offpeak_cached_input_price_micros_per_mtok: 3_000,
+        },
+      ],
+    }],
   })
+
   const p = await plugin()
+  // Sign-in is what gives provider.models() the key it needs for /v1/models.
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ plan: "Go" }) })
+  await p.auth.methods[0].authorize({ apiKey: KEY })
+  globalThis.fetch = async (url, init) => {
+    const href = String(url)
+    calls.push({ url: href, init })
+    const routes = {
+      "/v1/models": [200, {
+        data: [
+          {
+            id: "deepseek-v4.1-flash-1017",
+            name: "DeepSeek V4.1 Flash 1017",
+            context_length: 1_000_000,
+            max_completion_tokens: 65_536,
+            reasoning: { supported: true, efforts: ["none", "low", "high", "max"] },
+            architecture: { input_modalities: ["text", "image"] },
+          },
+        ],
+      }],
+      "/api/public/models": [200, {
+        models: [
+          {
+            code: "deepseek-v4.1-flash-1017",
+            offpeak_input_price_micros_per_mtok: 150_000,
+            offpeak_output_price_micros_per_mtok: 600_000,
+            offpeak_cached_input_price_micros_per_mtok: 3_000,
+          },
+        ],
+      }],
+    }
+    const match = Object.entries(routes).find(([part]) => href.includes(part))
+    const [status, payload] = match ? match[1] : [404, {}]
+    return { ok: status >= 200 && status < 300, status, json: async () => payload }
+  }
+
   const models = await p.provider.models({})
-  assert.deepEqual(models["deepseek-v4.1-flash"].cost, {
+  const model = models["deepseek-v4.1-flash-1017"]
+  assert.deepEqual(model.cost, {
     input: 0.15,
     output: 0.6,
     cache: { read: 0.003 },
   })
+  assert.deepEqual(model.limit, { context: 1_000_000, output: 65_536 })
+  assert.equal(model.reasoning, true)
+  assert.deepEqual(model.variants, {
+    none: { reasoningEffort: "none" },
+    low: { reasoningEffort: "low" },
+    high: { reasoningEffort: "high" },
+    max: { reasoningEffort: "max" },
+  })
+  assert.deepEqual(model.modalities, { input: ["text", "image"], output: ["text"] })
+  assert.equal(model.attachment, true)
 })
 
 test("the live model list falls back when the API is down", async () => {

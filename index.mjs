@@ -18,25 +18,62 @@ const SEVEN_DAYS = 7 * 24 * 60 * 60_000
 // Offline fallback only. The live /api/public/models response is authoritative;
 // these are the official standard (off-peak) USD list rates.
 const FALLBACK = {
-  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash", context: 1_000_000, output: 65_536, input: 0.15, outputPrice: 0.6, cache: 0.003 },
-  "deepseek-v4.1-pro": { name: "DeepSeek V4 Pro 0813", context: 1_000_000, output: 131_072, input: 0.66, outputPrice: 1.98, cache: 0.022 },
-  "glm-5.3": { name: "GLM-5.3", context: 1_000_000, output: 131_072, input: 1.4, outputPrice: 4.4, cache: 0.26 },
-  "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000, output: 131_072, input: 0.15, outputPrice: 0.5, cache: 0.03 },
+  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash", context: 1_000_000, output: 65_536, input: 0.15, outputPrice: 0.6, cache: 0.003, efforts: ["none", "low", "high", "max"] },
+  "deepseek-v4.1-pro": { name: "DeepSeek V4 Pro 0813", context: 1_000_000, output: 131_072, input: 0.66, outputPrice: 1.98, cache: 0.022, efforts: ["none", "low", "high", "max"] },
+  "glm-5.3": { name: "GLM-5.3", context: 1_000_000, output: 131_072, input: 1.4, outputPrice: 4.4, cache: 0.26, efforts: ["low", "medium", "high"] },
+  "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000, output: 131_072, input: 0.15, outputPrice: 0.5, cache: 0.03, efforts: ["low", "medium", "high"] },
   "kimi-k3.1-pro": { name: "Kimi K3.1 Pro", context: 1_000_000, output: 131_072, input: 2.0, outputPrice: 10.0, cache: 0.2 },
   "qwen3.8-max": { name: "Qwen3.8 Max", context: 1_000_000, output: 131_072, input: 2.0, outputPrice: 6.0, cache: 0.25 },
   "MiniMax-M3": { name: "MiniMax M3", context: 1_000_000, output: 131_072, input: 0.6, outputPrice: 2.4, cache: 0.12 },
+}
+
+const effortsOf = (m) => {
+  const list = m?.reasoning?.efforts ?? m?.reasoning_efforts
+  return Array.isArray(list) ? list.map(String).filter(Boolean) : []
+}
+
+// Magpie turns each variant into an OpenCode reasoning level. "none" is a
+// real level for the DeepSeek models, so it stays in the list: selecting it
+// is the off switch.
+const variantsOf = (efforts) =>
+  Object.fromEntries(efforts.map((effort) => [effort, { reasoningEffort: effort }]))
+
+const modalitiesOf = (m) => {
+  const input = m?.architecture?.input_modalities
+  return Array.isArray(input) && input.length ? input.map(String) : ["text"]
+}
+
+const modelRecord = ({ name, context, output, input, outputPrice, cache, efforts, inputModalities, reasoning }) => {
+  const levels = efforts ?? []
+  const thinks = reasoning ?? levels.length > 0
+  return {
+    name,
+    limit: { context: context || 1_000_000, output: output || 131_072 },
+    cost: { input, output: outputPrice, cache: { read: cache } },
+    tool_call: true,
+    attachment: inputModalities.includes("image"),
+    modalities: { input: inputModalities.length ? inputModalities : ["text"], output: ["text"] },
+    // OpenCode reads `reasoning`/`variants`; magpie's internalOf folds them
+    // into capabilities.reasoning. Both hosts then see the same levels.
+    ...(thinks ? { reasoning: true } : {}),
+    ...(levels.length ? { variants: variantsOf(levels) } : {}),
+  }
 }
 
 const fallbackModels = () =>
   Object.fromEntries(
     Object.entries(FALLBACK).map(([id, m]) => [
       id,
-      {
+      modelRecord({
         name: m.name,
         context: m.context,
         output: m.output,
-        cost: { input: m.input, output: m.outputPrice, cache: { read: m.cache } },
-      },
+        input: m.input,
+        outputPrice: m.outputPrice,
+        cache: m.cache,
+        efforts: m.efforts,
+        inputModalities: ["text"],
+      }),
     ]),
   )
 
@@ -55,30 +92,85 @@ async function fetchUsage(key) {
   return body
 }
 
-async function fetchModels() {
-  const res = await fetch(PUBLIC_MODELS, { headers: { Accept: "application/json" } })
-  if (!res.ok) throw new Error(`OpenKodo model list failed (${res.status})`)
-  const body = await res.json()
+const readJSON = async (url, key) => {
+  const headers = { Accept: "application/json" }
+  if (key) headers.Authorization = `Bearer ${key}`
+  const res = await fetch(url, { headers })
+  if (!res.ok) {
+    const error = new Error(`OpenKodo model list failed (${res.status})`)
+    error.status = res.status
+    throw error
+  }
+  return res.json()
+}
+
+async function fetchModels(key = sessionKey) {
+  // The public catalog is the only source with prices; the authenticated
+  // descriptor is the only source with reasoning.efforts. Read both and
+  // merge by model code.
+  let descriptor = null
+  let catalog = null
+  if (key) {
+    try {
+      descriptor = await readJSON(`${BASE}/models`, key)
+    } catch {}
+  }
+  try {
+    catalog = await readJSON(PUBLIC_MODELS)
+  } catch {}
+
+  const prices = new Map((catalog?.models ?? []).map((m) => [m.code, m]))
   const out = {}
-  for (const m of body.models || []) {
-    if (!m?.code) continue
-    out[m.code] = {
+
+  const descriptorModels = descriptor?.data ?? descriptor?.models ?? []
+  for (const m of descriptorModels) {
+    const code = m?.id ?? m?.code
+    if (!code) continue
+    const price = prices.get(code) ?? {}
+    out[code] = modelRecord({
+      name: m.name || price.name || code,
+      context: m.context_length ?? m.limit?.context ?? price.context_window,
+      output: m.max_completion_tokens ?? m.max_output_tokens ?? price.max_output,
+      // Show the standard (off-peak) rate the gateway charges most of the
+      // day, not the peak rate stored in the primary columns.
+      input: Number(price.offpeak_input_price_micros_per_mtok || price.input_price_micros_per_mtok || 0) / 1_000_000,
+      outputPrice: Number(price.offpeak_output_price_micros_per_mtok || price.output_price_micros_per_mtok || 0) / 1_000_000,
+      cache: Number(price.offpeak_cached_input_price_micros_per_mtok || price.cached_input_price_micros_per_mtok || 0) / 1_000_000,
+      efforts: effortsOf(m),
+      inputModalities: modalitiesOf(m),
+      reasoning: m?.reasoning?.supported,
+    })
+  }
+
+  // No authenticated descriptor: still publish the public catalog, with the
+  // coarse `capabilities` tag so the host can show a thinking on/off state.
+  for (const m of catalog?.models ?? []) {
+    if (!m?.code || out[m.code]) continue
+    const caps = Array.isArray(m.capabilities) ? m.capabilities : []
+    out[m.code] = modelRecord({
       name: m.name || m.code,
       context: m.context_window || 1_000_000,
       output: m.max_output || 131_072,
-      cost: {
-        // Show the standard (off-peak) rate the gateway charges most of the
-        // day, not the peak rate stored in the primary columns.
-        input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
-        output: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
-        cache: { read: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000 },
-      },
-    }
+      input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
+      outputPrice: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
+      cache: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000,
+      efforts: [],
+      inputModalities: ["text"],
+      reasoning: caps.includes("reasoning"),
+    })
   }
+
   return Object.keys(out).length ? out : fallbackModels()
 }
 
-export const OpenKodoAuthPlugin = async () => ({
+export const OpenKodoAuthPlugin = async () => {
+  // The last key the host validated. provider.models() has no credential
+  // argument, so this is what lets it read the authenticated descriptor (the
+  // only source that carries reasoning.efforts) instead of the public
+  // catalog. Per plugin instance, so tests and hosts never share a key.
+  let sessionKey = ""
+
+  return {
   config: async (cfg) => {
     cfg.provider ??= {}
     const p = (cfg.provider[ID] ??= {})
@@ -93,7 +185,7 @@ export const OpenKodoAuthPlugin = async () => ({
     id: ID,
     async models(provider) {
       try {
-        return await fetchModels()
+        return await fetchModels(sessionKey)
       } catch {
         return provider?.models && Object.keys(provider.models).length ? provider.models : fallbackModels()
       }
@@ -126,6 +218,7 @@ export const OpenKodoAuthPlugin = async () => ({
           try {
             const usage = await fetchUsage(key)
             if (!usage?.plan) throw new Error("OpenKodo usage response was not valid")
+            sessionKey = key
             return {
               type: "success",
               key,
@@ -142,6 +235,7 @@ export const OpenKodoAuthPlugin = async () => ({
       const auth = await getAuth()
       const key = keyOf(auth)
       if (!key) return {}
+      sessionKey = key
       return { baseURL: BASE, apiKey: key }
     },
 
@@ -155,7 +249,7 @@ export const OpenKodoAuthPlugin = async () => ({
         const usd = (micros) => Math.round(Number(micros || 0) / 10_000) / 100
         const remaining = usd(d.credits_remaining_micros)
         const included = usd(d.credits_included_micros)
-        const spent = Math.max(0, included - remaining)
+        const spent = Math.max(0, Math.round((included - remaining) * 100) / 100)
         const used5h = usd(d.cost_5h_micros)
         const cap5h = usd(d.credits_per_5h_micros)
         const used7d = usd(d.cost_7d_micros)
@@ -165,55 +259,79 @@ export const OpenKodoAuthPlugin = async () => ({
         // ages out. A window with no spend has nothing to expire.
         const rollingReset = (oldest, span) =>
           oldest ? new Date(new Date(oldest).getTime() + span).toISOString() : undefined
+
+        // Magpie's UsageWindow contract: `used` is a 0–100 percentage,
+        // `amount` is the used count in the window's unit, `limit` is the
+        // cap, and `span` is in seconds. Sending dollars as `used` made the
+        // card print "50 / 50" instead of "48.26 / 50".
+        const windowOf = (name, amount, limit, unit, extra = {}) => {
+          if (!(limit > 0)) return null
+          return {
+            name,
+            used: Math.round(Math.min(100, Math.max(0, (100 * amount) / limit)) * 100) / 100,
+            amount,
+            limit,
+            unit,
+            ...extra,
+          }
+        }
+        const window5h = cap5h > 0
+          ? windowOf("5 hours", used5h, cap5h, "USD", {
+              span: FIVE_HOURS / 1000,
+              display: `$${used5h.toFixed(2)} / $${cap5h.toFixed(2)}`,
+              ...(rollingReset(d.oldest_5h, FIVE_HOURS) ? { resetsAt: rollingReset(d.oldest_5h, FIVE_HOURS) } : {}),
+            })
+          : null
+        const window7d = cap7d > 0
+          ? windowOf("7 days", used7d, cap7d, "USD", {
+              span: SEVEN_DAYS / 1000,
+              display: `$${used7d.toFixed(2)} / $${cap7d.toFixed(2)}`,
+              ...(rollingReset(d.oldest_7d, SEVEN_DAYS) ? { resetsAt: rollingReset(d.oldest_7d, SEVEN_DAYS) } : {}),
+            })
+          : null
+        const monthWindow = included > 0
+          ? windowOf("Month", spent, included, "USD", {
+              display: `$${remaining.toFixed(2)} left of $${included.toFixed(2)}`,
+              ...(periodEnd ? { resetsAt: periodEnd } : {}),
+            })
+          : {
+              // Welcome-credit accounts have no plan pool, so a percentage
+              // against $0 would be nonsense. Magpie's balance-shaped window
+              // says exactly what is left.
+              name: "Month",
+              balance: remaining,
+              unit: "USD",
+              display: `$${remaining.toFixed(2)} remaining`,
+            }
+        const requestUsed = Number(d.model_window?.used ?? d.requests_5h ?? 0)
+        const requestLimit = Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0)
+        const requestWindow = windowOf(
+          d.model_window?.model ? `Requests / 5h · ${d.model_window.model}` : "Requests / 5h",
+          requestUsed,
+          requestLimit,
+          "requests",
+          {
+            span: FIVE_HOURS / 1000,
+            display: `${requestUsed.toLocaleString()} / ${requestLimit.toLocaleString()}`,
+            ...(d.model_window?.model ? { models: [d.model_window.model] } : {}),
+          },
+        )
         return {
           plan: d.plan,
           user: d.email,
           windows: [
-            ...(cap5h > 0
-              ? [{
-                  name: "5 hours",
-                  used: used5h,
-                  limit: cap5h,
-                  span: FIVE_HOURS,
-                  display: `$${used5h.toFixed(2)} / $${cap5h.toFixed(2)}`,
-                  ...(rollingReset(d.oldest_5h, FIVE_HOURS) ? { resetsAt: rollingReset(d.oldest_5h, FIVE_HOURS) } : {}),
-                }]
-              : []),
-            ...(cap7d > 0
-              ? [{
-                  name: "7 days",
-                  used: used7d,
-                  limit: cap7d,
-                  span: SEVEN_DAYS,
-                  display: `$${used7d.toFixed(2)} / $${cap7d.toFixed(2)}`,
-                  ...(rollingReset(d.oldest_7d, SEVEN_DAYS) ? { resetsAt: rollingReset(d.oldest_7d, SEVEN_DAYS) } : {}),
-                }]
-              : []),
-            {
-              name: "Month",
-              used: spent,
-              limit: included,
-              // Welcome-credit accounts have no plan pool, so "left of $0.00"
-              // would be nonsense. Show what they actually have.
-              display: included > 0
-                ? `$${remaining.toFixed(2)} left of $${included.toFixed(2)}`
-                : `$${remaining.toFixed(2)} remaining`,
-              ...(periodEnd ? { resetsAt: periodEnd } : {}),
-            },
-            {
-              name: d.model_window?.model ? `Requests / 5h · ${d.model_window.model}` : "Requests / 5h",
-              used: Number(d.model_window?.used ?? d.requests_5h ?? 0),
-              limit: Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0),
-              display: `${Number(d.model_window?.used ?? d.requests_5h ?? 0).toLocaleString()} / ${Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0).toLocaleString()}`,
-              span: FIVE_HOURS,
-            },
-          ],
+            ...(window5h ? [window5h] : []),
+            ...(window7d ? [window7d] : []),
+            monthWindow,
+            ...(requestWindow ? [requestWindow] : []),
+          ].filter(Boolean),
         }
       } catch (e) {
         return { error: e?.message || "OpenKodo usage unavailable", signIn: e?.status === 401 ? "expired" : "kept" }
       }
     },
   },
-})
+  }
+}
 
 export default OpenKodoAuthPlugin
