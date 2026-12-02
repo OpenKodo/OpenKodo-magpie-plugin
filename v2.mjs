@@ -19,9 +19,13 @@ const readKey = (auth) => String(auth?.key ?? auth?.access ?? "").trim()
 
 const methodsOf = (plugin) => plugin?.auth?.methods ?? []
 const loaderOf = (plugin) => plugin?.auth?.loader
-const modelsOf = async (plugin, provider) => {
+const modelsOf = async (plugin, provider, ctx) => {
+  let auth
   try {
-    const models = await plugin?.provider?.models?.(provider)
+    auth = await ctx?.auth?.get?.()
+  } catch {}
+  try {
+    const models = await plugin?.provider?.models?.(provider, { auth })
     if (models && Object.keys(models).length) return models
   } catch {}
   return provider?.models ?? {}
@@ -39,7 +43,7 @@ export async function setup(ctx) {
     icon: "https://openkodo.dev/favicon.svg",
     npm: "@ai-sdk/openai-compatible",
     api: BASE,
-    models: await modelsOf(plugin, provider),
+    models: await modelsOf(plugin, provider, ctx),
     auth: { type: "api" },
   }
 

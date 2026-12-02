@@ -15,7 +15,7 @@ const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 const FIVE_HOURS = 5 * 60 * 60_000
 const SEVEN_DAYS = 7 * 24 * 60 * 60_000
 
-// Offline fallback only. The live /api/public/models response is authoritative;
+// Offline fallback only. The live model catalogs are authoritative;
 // these are the official standard (off-peak) USD list rates.
 const FALLBACK = {
   "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash", context: 1_000_000, output: 65_536, input: 0.15, outputPrice: 0.6, cache: 0.003 },
@@ -55,17 +55,45 @@ async function fetchUsage(key) {
   return body
 }
 
-async function fetchModels() {
-  const res = await fetch(PUBLIC_MODELS, { headers: { Accept: "application/json" } })
+async function fetchModelList(url, headers, signal) {
+  const res = await fetch(url, { headers, signal })
   if (!res.ok) throw new Error(`OpenKodo model list failed (${res.status})`)
   const body = await res.json()
+  const models = body?.data ?? body?.models
+  if (!Array.isArray(models)) throw new Error("OpenKodo model list was not valid")
+  return models.filter(m => typeof (m?.code || m?.id) === "string" && (m.code || m.id).trim())
+}
+
+async function fetchModels(key, signal) {
+  // The account list supplies efforts and available IDs. The public catalog
+  // supplies prices and limits even when /v1/models only gives descriptors.
+  const [accountResult, publicResult] = await Promise.allSettled([
+    key
+      ? fetchModelList(`${BASE}/models`, { Authorization: `Bearer ${key}`, Accept: "application/json" }, signal)
+      : Promise.resolve([]),
+    fetchModelList(PUBLIC_MODELS, { Accept: "application/json" }, signal),
+  ])
+  const account = accountResult.status === "fulfilled" ? accountResult.value : []
+  const catalog = publicResult.status === "fulfilled" ? publicResult.value : []
+  const byID = new Map(catalog.map(m => [m.code || m.id, m]))
+  const models = account.length ? account : catalog
+  if (!models.length) throw new Error("OpenKodo model list was empty or unavailable")
   const out = {}
-  for (const m of body.models || []) {
-    if (!m?.code) continue
-    out[m.code] = {
-      name: m.name || m.code,
+  for (const descriptor of models) {
+    const id = descriptor.code || descriptor.id
+    const m = { ...byID.get(id), ...descriptor }
+    const declared = m.reasoning?.efforts ?? m.reasoning_efforts
+    const efforts = Array.isArray(declared) ? [...new Set(declared.filter(e => typeof e === "string" && e.trim()))] : []
+    const reasoning = efforts.length > 0 || m.reasoning === true || m.reasoning?.supported === true
+      || m.capabilities?.reasoning === true || (Array.isArray(m.capabilities) && m.capabilities.includes("reasoning"))
+    out[id] = {
+      name: m.name || id,
       context: m.context_window || 1_000_000,
       output: m.max_output || 131_072,
+      // Config readers use the top-level flag. Model hooks use capabilities.
+      reasoning,
+      capabilities: { reasoning },
+      ...(efforts.length ? { variants: Object.fromEntries(efforts.map(e => [e, { reasoningEffort: e }])) } : {}),
       cost: {
         // Show the standard (off-peak) rate the gateway charges most of the
         // day, not the peak rate stored in the primary columns.
@@ -91,9 +119,9 @@ export const OpenKodoAuthPlugin = async () => ({
 
   provider: {
     id: ID,
-    async models(provider) {
+    async models(provider, { auth, signal } = {}) {
       try {
-        return await fetchModels()
+        return await fetchModels(keyOf(auth), signal)
       } catch {
         return provider?.models && Object.keys(provider.models).length ? provider.models : fallbackModels()
       }
