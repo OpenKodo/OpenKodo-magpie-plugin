@@ -3,6 +3,20 @@
 All notable changes to this package. Versioned independently of the OpenKodo
 gateway.
 
+## 0.3.0
+
+- Show the reasoning levels each model declares in `GET /v1/models`
+  (`low`/`medium`/`high`/`max`, and `none` where the model offers an off
+  switch) instead of dropping `reasoning.efforts`.
+- Merge the authenticated descriptor with the public catalog so names, limits
+  and prices stay available.
+- Move model limits into the `limit: { context, output }` shape Magpie reads,
+  while keeping the older top-level fields for OpenCode 1.x.
+- Fix usage windows: `used` is now a percentage, `amount` is the used value,
+  `limit` is the cap, `unit` is `USD` or `requests`, and `span` is seconds.
+- Rename the public repository to **OpenKodo Magpie Plugin**; the Magpie row
+  still displays **OpenKodo**.
+
 ## 0.2.3
 
 - First public release on npm as `openkodo`.

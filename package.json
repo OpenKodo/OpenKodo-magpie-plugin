@@ -8,8 +8,8 @@
     },
     "icon": "https://openkodo.dev/openkodo-logo.svg"
   },
-  "version": "0.2.3",
-  "description": "OpenKodo plans, credits, usage windows, and models in OpenCode and magpie",
+  "version": "0.3.0",
+  "description": "OpenKodo Magpie plugin: plans, credits, usage windows, and models in Magpie and OpenCode",
   "type": "module",
   "main": "./v1.mjs",
   "exports": {
@@ -42,10 +42,10 @@
   "homepage": "https://openkodo.dev",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OpenKodo/magpie-plugin.git"
+    "url": "git+https://github.com/OpenKodo/OpenKodo-magpie-plugin.git"
   },
   "bugs": {
-    "url": "https://github.com/OpenKodo/magpie-plugin/issues"
+    "url": "https://github.com/OpenKodo/OpenKodo-magpie-plugin/issues"
   },
   "engines": {
     "node": ">=18"
