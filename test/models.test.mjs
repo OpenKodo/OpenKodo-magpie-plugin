@@ -4,7 +4,7 @@ import test from "node:test"
 import { OpenKodoAuthPlugin } from "../v1.mjs"
 import { setup } from "../v2.mjs"
 
-const KEY = "ok_live_test_key_not_real"
+const KEY = "ok_live_test"
 const PRIVATE = "https://api.openkodo.dev/v1/models"
 const PUBLIC = "https://api.openkodo.dev/api/public/models"
 const MODEL = "deepseek-v4-pro-0813"

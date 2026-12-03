@@ -24,6 +24,11 @@ jobs:
         with:
           node-version: 22
 
+      - name: Public surface check
+        env:
+          PUBLIC_DENYLIST: ${{ secrets.PUBLIC_DENYLIST }}
+        run: npm run check:public
+
       - name: Test
         run: npm test
 

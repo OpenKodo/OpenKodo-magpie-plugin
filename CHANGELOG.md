@@ -1,7 +1,15 @@
 # Changelog
 
-All notable changes to this package. Versioned independently of the OpenKodo
-gateway.
+All notable changes to this package. Versioned independently of OpenKodo.
+
+## 0.3.1
+
+- Render the 5-hour, 7-day and monthly windows as **plan credits**, not USD.
+- Add an estimated "requests left" to the 5-hour window based on the account's
+  recent average credit per request, so large agent requests are legible.
+- Set `limit.input` to 200k on long-context models so agent hosts compact
+  before a single prompt consumes a large share of the 5-hour credit cap.
+- Document plan credits vs dollars and the early-compaction behavior.
 
 ## 0.3.0
 
@@ -13,7 +21,7 @@ gateway.
 - Move model limits into the `limit: { context, output }` shape Magpie reads,
   while keeping the older top-level fields for OpenCode 1.x.
 - Fix usage windows: `used` is now a percentage, `amount` is the used value,
-  `limit` is the cap, `unit` is `USD` or `requests`, and `span` is seconds.
+  `limit` is the cap, `unit` identifies the window's unit, and `span` is seconds.
 - Rename the public repository to **OpenKodo Magpie Plugin**; the Magpie row
   still displays **OpenKodo**.
 
