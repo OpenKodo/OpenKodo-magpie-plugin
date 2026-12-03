@@ -66,6 +66,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Public surface check
+        env:
+          PUBLIC_DENYLIST: ${{ secrets.PUBLIC_DENYLIST }}
+        run: npm run check:public
       - name: Verify the published tarball contents
         run: |
           npm pack --dry-run 2>&1 | tee pack.txt

@@ -10,10 +10,14 @@ const ICON = "https://openkodo.dev/favicon.svg"
 const PUBLIC_MODELS = "https://api.openkodo.dev/api/public/models"
 const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 
-// The gateway's windows are rolling, not calendar-based, so the reset time is
+// OpenKodo's windows are rolling, not calendar-based, so the reset time is
 // when the oldest spend in the window falls out — not a fixed midnight.
 const FIVE_HOURS = 5 * 60 * 60_000
 const SEVEN_DAYS = 7 * 24 * 60 * 60_000
+// Agent hosts compact when the input reaches limit.input. A 1M-context model
+// with no input limit lets an agent grow the prompt far beyond a typical turn.
+// 200k keeps long-context capability but compacts early enough to stay economical.
+const COMPACT_AT = 200_000
 
 // Offline fallback only. The live model catalogs are authoritative;
 // these are the official standard (off-peak) USD list rates.
@@ -46,9 +50,10 @@ const modalitiesOf = (m) => {
 const modelRecord = ({ name, context, output, input, outputPrice, cache, efforts, inputModalities, reasoning }) => {
   const levels = efforts ?? []
   const thinks = reasoning ?? levels.length > 0
+  const ctx = context || 1_000_000
   return {
     name,
-    limit: { context: context || 1_000_000, output: output || 131_072 },
+    limit: { context: ctx, input: Math.min(ctx, COMPACT_AT), output: output || 131_072 },
     cost: { input, output: outputPrice, cache: { read: cache } },
     tool_call: true,
     attachment: inputModalities.includes("image"),
@@ -128,11 +133,12 @@ async function fetchModels(key, signal) {
     const context = m.context_length ?? m.limit?.context ?? m.context_window ?? 1_000_000
     const output = m.max_completion_tokens ?? m.max_output_tokens ?? m.limit?.output ?? m.max_output ?? 131_072
     const inputModalities = modalitiesOf(m)
+    const inputLimit = Math.min(context, COMPACT_AT)
     out[id] = {
       name: m.name || id,
       context,
       output,
-      limit: { context, output },
+      limit: { context, input: inputLimit, output },
       // Config readers use the top-level flag. Model hooks use capabilities.
       reasoning,
       capabilities: {
@@ -147,8 +153,8 @@ async function fetchModels(key, signal) {
       attachment: inputModalities.includes("image"),
       ...(efforts.length ? { variants: variantsOf(efforts) } : {}),
       cost: {
-        // Show the standard (off-peak) rate the gateway charges most of the
-        // day, not the peak rate stored in the primary columns.
+        // Show the standard (off-peak) list rate for most of the day, not the
+        // peak rate.
         input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
         output: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
         cache: { read: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000 },
@@ -241,15 +247,20 @@ export const OpenKodoAuthPlugin = async () => {
       if (!key) return { error: "not signed in", signIn: "expired" }
       try {
         const d = await fetchUsage(key)
-        // Cents, not raw division: $26.599999999999994 must render as $26.60.
-        const usd = (micros) => Math.round(Number(micros || 0) / 10_000) / 100
-        const remaining = usd(d.credits_remaining_micros)
-        const included = usd(d.credits_included_micros)
+        // Plan credits are OpenKodo's usage unit, not dollars.
+        const credits = (micros) => Math.round(Number(micros || 0) / 10_000) / 100
+        const remaining = credits(d.credits_remaining_micros)
+        const included = credits(d.credits_included_micros)
         const spent = Math.max(0, Math.round((included - remaining) * 100) / 100)
-        const used5h = usd(d.cost_5h_micros)
-        const cap5h = usd(d.credits_per_5h_micros)
-        const used7d = usd(d.cost_7d_micros)
-        const cap7d = usd(d.credits_per_week_micros)
+        const used5h = credits(d.cost_5h_micros)
+        const cap5h = credits(d.credits_per_5h_micros)
+        const used7d = credits(d.cost_7d_micros)
+        const cap7d = credits(d.credits_per_week_micros)
+        // The card can estimate how many requests are left at the account's
+        // current burn rate. This makes a large agent request legible.
+        const requests5h = Number(d.requests_5h ?? d.model_window?.used ?? 0)
+        const avgCredit5h = requests5h > 0 ? used5h / requests5h : 0
+        const requestsLeft5h = avgCredit5h > 0 ? Math.max(0, Math.floor((cap5h - used5h) / avgCredit5h)) : null
         const periodEnd = d.period_end ? new Date(d.period_end).toISOString() : undefined
         // Each window is rolling: the cap frees up when the oldest spend in it
         // ages out. A window with no spend has nothing to expire.
@@ -258,8 +269,7 @@ export const OpenKodoAuthPlugin = async () => {
 
         // Magpie's UsageWindow contract: `used` is a 0–100 percentage,
         // `amount` is the used count in the window's unit, `limit` is the
-        // cap, and `span` is in seconds. Sending dollars as `used` made the
-        // card print "50 / 50" instead of "48.26 / 50".
+        // cap, and `span` is in seconds. Credits are the plan's unit.
         const windowOf = (name, amount, limit, unit, extra = {}) => {
           if (!(limit > 0)) return null
           return {
@@ -272,32 +282,35 @@ export const OpenKodoAuthPlugin = async () => {
           }
         }
         const window5h = cap5h > 0
-          ? windowOf("5 hours", used5h, cap5h, "USD", {
+          ? windowOf("5 hours", used5h, cap5h, "credits", {
               span: FIVE_HOURS / 1000,
-              display: `$${used5h.toFixed(2)} / $${cap5h.toFixed(2)}`,
+              display: `${used5h.toFixed(2)} / ${cap5h.toFixed(2)} credits${requestsLeft5h !== null ? ` · ~${requestsLeft5h.toLocaleString()} left` : ""}`,
+              ...(requestsLeft5h !== null ? {
+                note: `At your recent average of ${avgCredit5h.toFixed(2)} credits per request, about ${requestsLeft5h.toLocaleString()} requests remain in this window.`,
+              } : {}),
               ...(rollingReset(d.oldest_5h, FIVE_HOURS) ? { resetsAt: rollingReset(d.oldest_5h, FIVE_HOURS) } : {}),
             })
           : null
         const window7d = cap7d > 0
-          ? windowOf("7 days", used7d, cap7d, "USD", {
+          ? windowOf("7 days", used7d, cap7d, "credits", {
               span: SEVEN_DAYS / 1000,
-              display: `$${used7d.toFixed(2)} / $${cap7d.toFixed(2)}`,
+              display: `${used7d.toFixed(2)} / ${cap7d.toFixed(2)} credits`,
               ...(rollingReset(d.oldest_7d, SEVEN_DAYS) ? { resetsAt: rollingReset(d.oldest_7d, SEVEN_DAYS) } : {}),
             })
           : null
         const monthWindow = included > 0
-          ? windowOf("Month", spent, included, "USD", {
-              display: `$${remaining.toFixed(2)} left of $${included.toFixed(2)}`,
+          ? windowOf("Month", spent, included, "credits", {
+              display: `${remaining.toFixed(2)} credits left of ${included.toFixed(2)}`,
               ...(periodEnd ? { resetsAt: periodEnd } : {}),
             })
           : {
-              // Welcome-credit accounts have no plan pool, so a percentage
+              // Welcome-credit accounts have no monthly plan credits, so a percentage
               // against $0 would be nonsense. Magpie's balance-shaped window
               // says exactly what is left.
               name: "Month",
               balance: remaining,
-              unit: "USD",
-              display: `$${remaining.toFixed(2)} remaining`,
+              unit: "credits",
+              display: `${remaining.toFixed(2)} credits remaining`,
             }
         const requestUsed = Number(d.model_window?.used ?? d.requests_5h ?? 0)
         const requestLimit = Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0)

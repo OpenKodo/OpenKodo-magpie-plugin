@@ -8,7 +8,7 @@
     },
     "icon": "https://openkodo.dev/openkodo-logo.svg"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "OpenKodo Magpie plugin: plans, credits, usage windows, and models in Magpie and OpenCode",
   "type": "module",
   "main": "./v1.mjs",
@@ -26,7 +26,9 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "pack:check": "npm pack --dry-run"
+    "check:public": "node scripts/check-public.mjs",
+    "prepublishOnly": "npm run check:public && npm test",
+    "pack:check": "npm run check:public && npm pack --dry-run"
   },
   "keywords": [
     "openkodo",

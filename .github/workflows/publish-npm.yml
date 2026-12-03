@@ -23,9 +23,15 @@ jobs:
       - name: Test before publishing
         run: npm test
 
+      - name: Public surface check
+        env:
+          PUBLIC_DENYLIST: ${{ secrets.PUBLIC_DENYLIST }}
+        run: npm run check:public
+
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PUBLIC_DENYLIST: ${{ secrets.PUBLIC_DENYLIST }}
         run: |
           if [ -z "${NODE_AUTH_TOKEN}" ]; then
             echo "::error::NPM_TOKEN is not set. Add an npm automation token in Settings → Secrets."

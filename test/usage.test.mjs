@@ -3,7 +3,7 @@ import test from "node:test"
 
 import { OpenKodoAuthPlugin } from "../index.mjs"
 
-const KEY = "ok_live_test_key_not_real"
+const KEY = "ok_live_test"
 
 // stubFetch replaces global fetch for one test and records what was requested.
 function stubFetch(payload, status = 200) {
@@ -69,28 +69,30 @@ test("cloud auth: three spend windows plus the request guardrail", async () => {
   )
 
   const [five, seven, month] = usage.windows
-  assert.equal(five.display, "$4.20 / $25.00")
+  assert.match(five.display, /^4\.20 \/ 25\.00 credits/)
+  assert.match(five.display, /~594 left$/)
   assert.equal(five.limit, 25)
   assert.equal(five.amount, 4.2)
   assert.equal(five.used, 16.8)
-  assert.equal(five.unit, "USD")
+  assert.equal(five.unit, "credits")
+  assert.match(five.note, /about 594 requests remain/)
   // Magpie's span is seconds, not milliseconds.
   assert.equal(five.span, 5 * 60 * 60)
   // Rolling: the oldest 5h spend ages out five hours after it happened.
   assert.equal(five.resetsAt, "2026-11-18T20:00:00.000Z")
 
-  assert.equal(seven.display, "$18.90 / $50.00")
+  assert.equal(seven.display, "18.90 / 50.00 credits")
   assert.equal(seven.amount, 18.9)
   assert.equal(seven.used, 37.8)
-  assert.equal(seven.unit, "USD")
+  assert.equal(seven.unit, "credits")
   assert.equal(seven.span, 7 * 24 * 60 * 60)
   assert.equal(seven.resetsAt, "2026-11-21T09:30:00.000Z")
 
-  assert.equal(month.display, "$73.40 left of $100.00")
+  assert.equal(month.display, "73.40 credits left of 100.00")
   assert.equal(month.amount, 26.6)
   assert.equal(month.limit, 100)
   assert.equal(month.used, 26.6)
-  assert.equal(month.unit, "USD")
+  assert.equal(month.unit, "credits")
   assert.equal(month.resetsAt, "2026-12-18T00:00:00.000Z")
 
   const requests = usage.windows.find((w) => w.name.startsWith("Requests"))
@@ -99,6 +101,29 @@ test("cloud auth: three spend windows plus the request guardrail", async () => {
   assert.equal(requests.used, 0.2)
   assert.equal(requests.unit, "requests")
   assert.equal(requests.span, 5 * 60 * 60)
+})
+
+test("plan credits are shown as credits, not dollars, with a request estimate", async () => {
+  stubFetch({
+    email: "go@example.com",
+    plan: "Go",
+    credits_remaining_micros: 87_500_000,
+    credits_included_micros: 100_000_000,
+    credits_per_5h_micros: 25_000_000,
+    cost_5h_micros: 12_500_000,
+    credits_per_week_micros: 50_000_000,
+    cost_7d_micros: 20_000_000,
+    requests_5h: 100,
+    requests_limit_5h: 10_000,
+    model_window: { model: "example-model", used: 100, limit: 10_000 },
+  })
+  const p = await plugin()
+  const usage = await p.auth.usage(authed)
+  const five = usage.windows.find((w) => w.name === "5 hours")
+  assert.equal(five.unit, "credits")
+  assert.match(five.display, /^12\.50 \/ 25\.00 credits/)
+  assert.match(five.display, /~100 left$/)
+  assert.match(five.note, /about 100 requests remain/)
 })
 
 test("money is rounded to cents, never raw floating point", async () => {
@@ -139,9 +164,9 @@ test("welcome-credit accounts do not claim a zero-dollar pool", async () => {
   const p = await plugin()
   const usage = await p.auth.usage(authed)
   const month = usage.windows.find((w) => w.name === "Month")
-  assert.equal(month.display, "$9.95 remaining")
+  assert.equal(month.display, "9.95 credits remaining")
   assert.equal(month.balance, 9.95)
-  assert.equal(month.unit, "USD")
+  assert.equal(month.unit, "credits")
   assert.equal(month.used, undefined)
   assert.equal(month.limit, undefined)
   assert.equal(usage.windows.some((w) => w.name === "5 hours"), false)
@@ -190,7 +215,7 @@ test("sign-in rejects anything that is not an OpenKodo key", async () => {
   assert.equal(result.type, "failed")
 })
 
-test("sign-in accepts a key the gateway validates", async () => {
+test("sign-in accepts a key OpenKodo validates", async () => {
   const calls = stubFetch({ plan: "Pro", email: "pro@example.com" })
   const p = await plugin()
   const result = await p.auth.methods[0].authorize({ apiKey: KEY })
@@ -213,8 +238,8 @@ test("models merge the authenticated efforts with the public prices", async () =
       object: "list",
       data: [
         {
-          id: "deepseek-v4.1-flash-1017",
-          name: "DeepSeek V4.1 Flash 1017",
+          id: "example-model",
+          name: "Example Model",
           context_length: 1_000_000,
           max_completion_tokens: 65_536,
           reasoning: { supported: true, efforts: ["none", "low", "high", "max"] },
@@ -225,8 +250,8 @@ test("models merge the authenticated efforts with the public prices", async () =
     "/api/public/models": [200, {
       models: [
         {
-          code: "deepseek-v4.1-flash-1017",
-          name: "DeepSeek V4.1 Flash 1017",
+          code: "example-model",
+          name: "Example Model",
           context_window: 1_000_000,
           max_output: 65_536,
           offpeak_input_price_micros_per_mtok: 150_000,
@@ -248,8 +273,8 @@ test("models merge the authenticated efforts with the public prices", async () =
       "/v1/models": [200, {
         data: [
           {
-            id: "deepseek-v4.1-flash-1017",
-            name: "DeepSeek V4.1 Flash 1017",
+            id: "example-model",
+            name: "Example Model",
             context_length: 1_000_000,
             max_completion_tokens: 65_536,
             reasoning: { supported: true, efforts: ["none", "low", "high", "max"] },
@@ -260,7 +285,7 @@ test("models merge the authenticated efforts with the public prices", async () =
       "/api/public/models": [200, {
         models: [
           {
-            code: "deepseek-v4.1-flash-1017",
+            code: "example-model",
             offpeak_input_price_micros_per_mtok: 150_000,
             offpeak_output_price_micros_per_mtok: 600_000,
             offpeak_cached_input_price_micros_per_mtok: 3_000,
@@ -274,13 +299,13 @@ test("models merge the authenticated efforts with the public prices", async () =
   }
 
   const models = await p.provider.models({})
-  const model = models["deepseek-v4.1-flash-1017"]
+  const model = models["example-model"]
   assert.deepEqual(model.cost, {
     input: 0.15,
     output: 0.6,
     cache: { read: 0.003 },
   })
-  assert.deepEqual(model.limit, { context: 1_000_000, output: 65_536 })
+  assert.deepEqual(model.limit, { context: 1_000_000, input: 200_000, output: 65_536 })
   assert.equal(model.reasoning, true)
   assert.deepEqual(model.variants, {
     none: { reasoningEffort: "none" },

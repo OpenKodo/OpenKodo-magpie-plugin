@@ -43,7 +43,7 @@ test("2.x setup publishes the provider, its models, and its icon", async () => {
     provider: { set: async (p) => (published = p) },
     auth: {
       method: async (m) => (method = m),
-      get: async () => ({ key: "ok_live_test_key_not_real" }),
+      get: async () => ({ key: "ok_live_test" }),
       provider: () => {},
     },
   })
