@@ -322,7 +322,14 @@ test("the live model list falls back when the API is down", async () => {
   const p = await plugin()
   const models = await p.provider.models({ models: {} })
   assert.ok(Object.keys(models).length > 0)
-  assert.ok(models["deepseek-v4.1-flash"])
+  // The offline cards carry today's models, the real window and the levels,
+  // so a failed catalog fetch never degrades into 200k cards with no efforts.
+  const ds = models["deepseek-v4.1-flash-1017"]
+  assert.ok(ds)
+  assert.equal(ds.limit.context, 1_000_000)
+  assert.equal(ds.limit.input, 1_000_000)
+  assert.deepEqual(Object.keys(ds.variants), ["none", "low", "high", "max"])
+  assert.equal(models["hy4"].limit.input, 1_000_000)
 })
 
 test("the loader hands the host the base URL and key", async () => {

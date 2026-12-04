@@ -2,6 +2,16 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## 0.3.3
+
+- Refresh the offline fallback catalogue to the models served today
+  (`deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-economy`,
+  `deepseek-v4-pro-0813`, GLM-5.3 family, Hunyuan 4 family, GPT 6.x,
+  MiniMax M4), each with its real context window and thinking levels.
+- A host that cannot reach either catalog now shows those cards instead of
+  older ids, so no model appears with a 200k prompt cap or an empty effort
+  picker.
+
 ## 0.3.2
 
 - Fix the model card showing 200k/250k context for every model. `limit.input`

@@ -96,12 +96,19 @@ const allowLine = (line) =>
   // contract, not internal cost data.
   /cost_5h_micros|cost_7d_micros|credits_per_5h_micros|credits_per_week_micros/.test(line)
 
+// Model ids and names the public catalogue and the website already show. The
+// private list keeps shorthand for them ("1017", "Eco") that must not leak
+// into prose; naming the full id is the public contract, so only these exact
+// strings are taken out of the line before the private-term pass.
+const PUBLIC_MODEL_IDS =
+  /\bdeepseek-v4\.1-flash-(?:1017|economy)\b|DeepSeek V4\.1 Flash (?:1017|Economy|Eco)\b/g
+
 let findings = 0
 for (const file of files) {
   const text = readFileSync(file, "utf8")
   const lines = text.split("\n")
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
+    const line = lines[i].replace(PUBLIC_MODEL_IDS, "")
     if (allowLine(line)) continue
     for (const check of checks) {
       check.re.lastIndex = 0

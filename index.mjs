@@ -14,16 +14,24 @@ const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 // when the oldest spend in the window falls out — not a fixed midnight.
 const FIVE_HOURS = 5 * 60 * 60_000
 const SEVEN_DAYS = 7 * 24 * 60 * 60_000
-// Offline fallback only. The live model catalogs are authoritative;
-// these are the official standard (off-peak) USD list rates.
+// Offline fallback only. The live catalogs are authoritative; these are the
+// official standard (off-peak) USD list rates. They exist so a host that
+// cannot reach either catalog still shows the models we serve today, with
+// their real context windows and thinking levels, instead of stale cards
+// with a 200k ceiling and no effort picker.
 const FALLBACK = {
-  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash", context: 1_000_000, output: 65_536, input: 0.15, outputPrice: 0.6, cache: 0.003, efforts: ["none", "low", "high", "max"] },
-  "deepseek-v4.1-pro": { name: "DeepSeek V4 Pro 0813", context: 1_000_000, output: 131_072, input: 0.66, outputPrice: 1.98, cache: 0.022, efforts: ["none", "low", "high", "max"] },
+  "deepseek-v4.1-flash-1017": { name: "DeepSeek V4.1 Flash 1017", context: 1_000_000, output: 65_536, input: 0.15, outputPrice: 0.6, cache: 0.003, efforts: ["none", "low", "high", "max"], vision: true },
+  "deepseek-v4.1-flash-economy": { name: "DeepSeek V4.1 Flash Economy", context: 1_000_000, output: 65_536, input: 0.12, outputPrice: 0.48, cache: 0.0024, efforts: ["none", "low", "high", "max"], vision: true },
+  "deepseek-v4-pro-0813": { name: "DeepSeek V4 Pro 0813", context: 1_000_000, output: 131_072, input: 0.66, outputPrice: 1.98, cache: 0.022, efforts: ["none", "low", "high", "max"] },
   "glm-5.3": { name: "GLM-5.3", context: 1_000_000, output: 131_072, input: 1.4, outputPrice: 4.4, cache: 0.26, efforts: ["low", "medium", "high"] },
   "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000, output: 131_072, input: 0.15, outputPrice: 0.5, cache: 0.03, efforts: ["low", "medium", "high"] },
-  "kimi-k3.1-pro": { name: "Kimi K3.1 Pro", context: 1_000_000, output: 131_072, input: 2.0, outputPrice: 10.0, cache: 0.2 },
-  "qwen3.8-max": { name: "Qwen3.8 Max", context: 1_000_000, output: 131_072, input: 2.0, outputPrice: 6.0, cache: 0.25 },
-  "MiniMax-M3": { name: "MiniMax M3", context: 1_000_000, output: 131_072, input: 0.6, outputPrice: 2.4, cache: 0.12 },
+  "glm-5.3-flashx": { name: "GLM-5.3 FlashX", context: 131_072, output: 98_304, input: 0.3944, outputPrice: 1.3803, cache: 0.1124, efforts: ["low", "medium", "high"] },
+  hy4: { name: "Hunyuan 4", context: 1_000_000, output: 65_536, input: 0.8333, outputPrice: 2.5, cache: 0.0417, efforts: ["low", "medium", "high"] },
+  "hy4-flash": { name: "Hunyuan 4 Flash", context: 1_000_000, output: 131_072, input: 0.0694, outputPrice: 0.2778, cache: 0.0028, efforts: ["low", "medium", "high"] },
+  "gpt-6.2-sol": { name: "GPT 6.2 Sol", context: 1_052_672, output: 128_000, input: 0.2778, outputPrice: 1.3889, cache: 0.0139, efforts: ["low", "medium", "high"], vision: true },
+  "gpt-6.2-astra": { name: "GPT 6.2 Astra", context: 1_052_672, output: 128_000, input: 1.1111, outputPrice: 5.5556, cache: 0.0556, efforts: ["low", "medium", "high"], vision: true },
+  "gpt-6.1-terra": { name: "GPT 6.1 Terra", context: 1_050_000, output: 128_000, input: 0.1389, outputPrice: 0.6944, cache: 0.0069, efforts: ["low", "medium", "high"], vision: true },
+  "MiniMax-M4": { name: "MiniMax M4", context: 1_000_000, output: 131_072, input: 0.8, outputPrice: 3.1, cache: 0.05, efforts: ["low", "medium", "high"], vision: true },
 }
 
 const effortsOf = (m) => {
@@ -72,7 +80,7 @@ const fallbackModels = () =>
         outputPrice: m.outputPrice,
         cache: m.cache,
         efforts: m.efforts,
-        inputModalities: ["text"],
+        inputModalities: m.vision ? ["text", "image"] : ["text"],
       }),
     ]),
   )
