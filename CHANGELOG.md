@@ -2,6 +2,12 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## 0.3.2
+
+- Fix the model card showing 200k/250k context for every model. `limit.input`
+  now mirrors the live catalog's real context window instead of being capped
+  at 200k for early compaction.
+
 ## 0.3.1
 
 - Render the 5-hour, 7-day and monthly windows as **plan credits**, not USD.

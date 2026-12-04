@@ -58,6 +58,8 @@ test("1.x models uses account descriptors and retains public prices and limits",
   assert.deepEqual(Object.keys(models), [MODEL])
   assert.equal(models[MODEL].name, "DeepSeek V4 Pro 0813")
   assert.equal(models[MODEL].context, 1_000_000)
+  assert.equal(models[MODEL].limit.context, 1_000_000)
+  assert.equal(models[MODEL].limit.input, 1_000_000)
   assert.equal(models[MODEL].output, 131_072)
   assert.deepEqual(models[MODEL].cost, { input: 0.66, output: 1.98, cache: { read: 0.022 } })
   assert.equal(calls.find(call => call.url === PRIVATE).init.headers.Authorization, `Bearer ${KEY}`)

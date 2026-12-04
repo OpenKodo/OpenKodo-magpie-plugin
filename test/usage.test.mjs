@@ -305,7 +305,7 @@ test("models merge the authenticated efforts with the public prices", async () =
     output: 0.6,
     cache: { read: 0.003 },
   })
-  assert.deepEqual(model.limit, { context: 1_000_000, input: 200_000, output: 65_536 })
+  assert.deepEqual(model.limit, { context: 1_000_000, input: 1_000_000, output: 65_536 })
   assert.equal(model.reasoning, true)
   assert.deepEqual(model.variants, {
     none: { reasoningEffort: "none" },

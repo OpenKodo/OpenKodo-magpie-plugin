@@ -14,11 +14,6 @@ const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 // when the oldest spend in the window falls out — not a fixed midnight.
 const FIVE_HOURS = 5 * 60 * 60_000
 const SEVEN_DAYS = 7 * 24 * 60 * 60_000
-// Agent hosts compact when the input reaches limit.input. A 1M-context model
-// with no input limit lets an agent grow the prompt far beyond a typical turn.
-// 200k keeps long-context capability but compacts early enough to stay economical.
-const COMPACT_AT = 200_000
-
 // Offline fallback only. The live model catalogs are authoritative;
 // these are the official standard (off-peak) USD list rates.
 const FALLBACK = {
@@ -53,7 +48,7 @@ const modelRecord = ({ name, context, output, input, outputPrice, cache, efforts
   const ctx = context || 1_000_000
   return {
     name,
-    limit: { context: ctx, input: Math.min(ctx, COMPACT_AT), output: output || 131_072 },
+    limit: { context: ctx, input: ctx, output: output || 131_072 },
     cost: { input, output: outputPrice, cache: { read: cache } },
     tool_call: true,
     attachment: inputModalities.includes("image"),
@@ -133,12 +128,11 @@ async function fetchModels(key, signal) {
     const context = m.context_length ?? m.limit?.context ?? m.context_window ?? 1_000_000
     const output = m.max_completion_tokens ?? m.max_output_tokens ?? m.limit?.output ?? m.max_output ?? 131_072
     const inputModalities = modalitiesOf(m)
-    const inputLimit = Math.min(context, COMPACT_AT)
     out[id] = {
       name: m.name || id,
       context,
       output,
-      limit: { context, input: inputLimit, output },
+      limit: { context, input: context, output },
       // Config readers use the top-level flag. Model hooks use capabilities.
       reasoning,
       capabilities: {
