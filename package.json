@@ -8,7 +8,7 @@
     },
     "icon": "https://openkodo.dev/openkodo-logo.svg"
   },
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "OpenKodo Magpie plugin: plans, credits, usage windows, and models in Magpie and OpenCode",
   "type": "module",
   "main": "./v1.mjs",

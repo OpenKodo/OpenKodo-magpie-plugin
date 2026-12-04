@@ -2,6 +2,13 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## 0.3.4
+
+- Advertise the full effort range the API now returns: `low` through
+  `xhigh`/`max` for the GPT 6.x models, and `low` through `max` for
+  MiniMax M4. The offline fallback cards carry the same levels, so a model
+  no longer looks capped at `high` when the catalogue is unreachable.
+
 ## 0.3.3
 
 - Refresh the offline fallback catalogue to the models served today

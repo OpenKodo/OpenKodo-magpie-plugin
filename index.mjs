@@ -28,10 +28,10 @@ const FALLBACK = {
   "glm-5.3-flashx": { name: "GLM-5.3 FlashX", context: 131_072, output: 98_304, input: 0.3944, outputPrice: 1.3803, cache: 0.1124, efforts: ["low", "medium", "high"] },
   hy4: { name: "Hunyuan 4", context: 1_000_000, output: 65_536, input: 0.8333, outputPrice: 2.5, cache: 0.0417, efforts: ["low", "medium", "high"] },
   "hy4-flash": { name: "Hunyuan 4 Flash", context: 1_000_000, output: 131_072, input: 0.0694, outputPrice: 0.2778, cache: 0.0028, efforts: ["low", "medium", "high"] },
-  "gpt-6.2-sol": { name: "GPT 6.2 Sol", context: 1_052_672, output: 128_000, input: 0.2778, outputPrice: 1.3889, cache: 0.0139, efforts: ["low", "medium", "high"], vision: true },
-  "gpt-6.2-astra": { name: "GPT 6.2 Astra", context: 1_052_672, output: 128_000, input: 1.1111, outputPrice: 5.5556, cache: 0.0556, efforts: ["low", "medium", "high"], vision: true },
-  "gpt-6.1-terra": { name: "GPT 6.1 Terra", context: 1_050_000, output: 128_000, input: 0.1389, outputPrice: 0.6944, cache: 0.0069, efforts: ["low", "medium", "high"], vision: true },
-  "MiniMax-M4": { name: "MiniMax M4", context: 1_000_000, output: 131_072, input: 0.8, outputPrice: 3.1, cache: 0.05, efforts: ["low", "medium", "high"], vision: true },
+  "gpt-6.2-sol": { name: "GPT 6.2 Sol", context: 1_052_672, output: 128_000, input: 0.2778, outputPrice: 1.3889, cache: 0.0139, efforts: ["low", "medium", "high", "xhigh", "max"], vision: true },
+  "gpt-6.2-astra": { name: "GPT 6.2 Astra", context: 1_052_672, output: 128_000, input: 1.1111, outputPrice: 5.5556, cache: 0.0556, efforts: ["low", "medium", "high", "xhigh", "max"], vision: true },
+  "gpt-6.1-terra": { name: "GPT 6.1 Terra", context: 1_050_000, output: 128_000, input: 0.1389, outputPrice: 0.6944, cache: 0.0069, efforts: ["low", "medium", "high", "xhigh", "max"], vision: true },
+  "MiniMax-M4": { name: "MiniMax M4", context: 1_000_000, output: 131_072, input: 0.8, outputPrice: 3.1, cache: 0.05, efforts: ["low", "medium", "high", "max"], vision: true },
 }
 
 const effortsOf = (m) => {
