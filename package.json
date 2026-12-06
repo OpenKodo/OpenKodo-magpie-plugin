@@ -3,13 +3,13 @@
   "magpie": {
     "name": "OpenKodo",
     "summary": {
-      "en": "OpenKodo: plans, credits and usage windows",
-      "zh": "OpenKodo：套餐、额度与用量窗口"
+      "en": "OpenKodo: plan, usage windows and models",
+      "zh": "OpenKodo：套餐、用量窗口与模型"
     },
     "icon": "https://openkodo.dev/openkodo-logo.svg"
   },
-  "version": "0.3.4",
-  "description": "OpenKodo Magpie plugin: plans, credits, usage windows, and models in Magpie and OpenCode",
+  "version": "0.3.5",
+  "description": "OpenKodo Magpie plugin: plan, usage windows and models in Magpie and OpenCode",
   "type": "module",
   "main": "./v1.mjs",
   "exports": {

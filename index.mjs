@@ -2,7 +2,7 @@
 //
 // An account is an OpenKodo API key (`ok_live_...`). The plugin validates it
 // against /api/plugin/usage, declares the live model catalog, and exposes the
-// credit balance and 5-hour request window to magpie's account card.
+// plan, 5-hour and 7-day windows (as % used) to magpie's account card.
 
 const ID = "openkodo"
 const BASE = "https://api.openkodo.dev/v1"
@@ -10,8 +10,9 @@ const ICON = "https://openkodo.dev/favicon.svg"
 const PUBLIC_MODELS = "https://api.openkodo.dev/api/public/models"
 const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 
-// OpenKodo's windows are rolling, not calendar-based, so the reset time is
-// when the oldest spend in the window falls out — not a fixed midnight.
+// OpenKodo's 5-hour and 7-day windows are fixed blocks counted from the
+// start of the account's plan period. Each comes back to 100% at the end of
+// its block; the API reports that time as resets_5h_at / resets_7d_at.
 const FIVE_HOURS = 5 * 60 * 60_000
 const SEVEN_DAYS = 7 * 24 * 60 * 60_000
 // Offline fallback only. The live catalogs are authoritative; these are the
@@ -28,9 +29,6 @@ const FALLBACK = {
   "glm-5.3-flashx": { name: "GLM-5.3 FlashX", context: 131_072, output: 98_304, input: 0.3944, outputPrice: 1.3803, cache: 0.1124, efforts: ["low", "medium", "high"] },
   hy4: { name: "Hunyuan 4", context: 1_000_000, output: 65_536, input: 0.8333, outputPrice: 2.5, cache: 0.0417, efforts: ["low", "medium", "high"] },
   "hy4-flash": { name: "Hunyuan 4 Flash", context: 1_000_000, output: 131_072, input: 0.0694, outputPrice: 0.2778, cache: 0.0028, efforts: ["low", "medium", "high"] },
-  "gpt-6.2-sol": { name: "GPT 6.2 Sol", context: 1_052_672, output: 128_000, input: 0.2778, outputPrice: 1.3889, cache: 0.0139, efforts: ["low", "medium", "high", "xhigh", "max"], vision: true },
-  "gpt-6.2-astra": { name: "GPT 6.2 Astra", context: 1_052_672, output: 128_000, input: 1.1111, outputPrice: 5.5556, cache: 0.0556, efforts: ["low", "medium", "high", "xhigh", "max"], vision: true },
-  "gpt-6.1-terra": { name: "GPT 6.1 Terra", context: 1_050_000, output: 128_000, input: 0.1389, outputPrice: 0.6944, cache: 0.0069, efforts: ["low", "medium", "high", "xhigh", "max"], vision: true },
   "MiniMax-M4": { name: "MiniMax M4", context: 1_000_000, output: 131_072, input: 0.8, outputPrice: 3.1, cache: 0.05, efforts: ["low", "medium", "high", "max"], vision: true },
 }
 
@@ -249,84 +247,90 @@ export const OpenKodoAuthPlugin = async () => {
       if (!key) return { error: "not signed in", signIn: "expired" }
       try {
         const d = await fetchUsage(key)
-        // Plan credits are OpenKodo's usage unit, not dollars.
-        const credits = (micros) => Math.round(Number(micros || 0) / 10_000) / 100
-        const remaining = credits(d.credits_remaining_micros)
-        const included = credits(d.credits_included_micros)
-        const spent = Math.max(0, Math.round((included - remaining) * 100) / 100)
-        const used5h = credits(d.cost_5h_micros)
-        const cap5h = credits(d.credits_per_5h_micros)
-        const used7d = credits(d.cost_7d_micros)
-        const cap7d = credits(d.credits_per_week_micros)
-        // The card can estimate how many requests are left at the account's
-        // current burn rate. This makes a large agent request legible.
-        const requests5h = Number(d.requests_5h ?? d.model_window?.used ?? 0)
-        const avgCredit5h = requests5h > 0 ? used5h / requests5h : 0
-        const requestsLeft5h = avgCredit5h > 0 ? Math.max(0, Math.floor((cap5h - used5h) / avgCredit5h)) : null
-        const periodEnd = d.period_end ? new Date(d.period_end).toISOString() : undefined
-        // Each window is rolling: the cap frees up when the oldest spend in it
-        // ages out. A window with no spend has nothing to expire.
-        const rollingReset = (oldest, span) =>
-          oldest ? new Date(new Date(oldest).getTime() + span).toISOString() : undefined
-
-        // Magpie's UsageWindow contract: `used` is a 0–100 percentage,
-        // `amount` is the used count in the window's unit, `limit` is the
-        // cap, and `span` is in seconds. Credits are the plan's unit.
-        const windowOf = (name, amount, limit, unit, extra = {}) => {
-          if (!(limit > 0)) return null
-          return {
-            name,
-            used: Math.round(Math.min(100, Math.max(0, (100 * amount) / limit)) * 100) / 100,
-            amount,
-            limit,
-            unit,
-            ...extra,
-          }
+        // A plan is not a dollar balance for any mix of models: each model's
+        // monthly limit is the whole plan spent on that model. So every window
+        // is shown as a share used, never as credits or dollars.
+        const truncPct = (v) => {
+          const x = Math.max(0, Math.min(100, Number(v) || 0))
+          return Math.floor(x * 100 + 1e-9) / 100
         }
-        const window5h = cap5h > 0
-          ? windowOf("5 hours", used5h, cap5h, "credits", {
+        // Truncated, never rounded: 0.05% stays 0.05%, 99.96% never reads 100%.
+        const showPct = (x) => {
+          if (x <= 0) return "0"
+          if (x >= 100) return "100"
+          if (x < 0.01) return "<0.01"
+          const dp = x < 10 ? 2 : 1
+          return (Math.floor(x * 10 ** dp + 1e-9) / 10 ** dp).toFixed(dp).replace(/\.?0+$/, "")
+        }
+        const pctOf = (field, used, limit) => {
+          if (d[field] !== undefined && d[field] !== null) return truncPct(d[field])
+          const u = Number(used || 0)
+          const l = Number(limit || 0)
+          return l > 0 ? truncPct((100 * u) / l) : 0
+        }
+        const iso = (t) => (t ? new Date(t).toISOString() : undefined)
+        // Older servers sent only the block start (oldest_*); the block ends
+        // one window later.
+        const blockEnd = (resets, start, span) =>
+          iso(resets) ?? (start ? new Date(new Date(start).getTime() + span).toISOString() : undefined)
+
+        const periodEnd = iso(d.period_end)
+        const has5h = Number(d.credits_per_5h_micros || 0) > 0
+        const has7d = Number(d.credits_per_week_micros || 0) > 0
+        const hasPlan = Number(d.credits_included_micros || 0) > 0
+
+        // Magpie's UsageWindow contract: `used` is a 0–100 percentage and
+        // `span` is in seconds. Amount and limit are the same percentage.
+        const shareWindow = (name, used, extra = {}) => ({
+          name,
+          used,
+          amount: used,
+          limit: 100,
+          unit: "%",
+          display: `${showPct(used)}% used`,
+          ...extra,
+        })
+        const reset5h = blockEnd(d.resets_5h_at, d.oldest_5h, FIVE_HOURS)
+        const reset7d = blockEnd(d.resets_7d_at, d.oldest_7d, SEVEN_DAYS)
+        const window5h = has5h
+          ? shareWindow("5 hours", pctOf("window_5h_used_pct", d.cost_5h_micros, d.credits_per_5h_micros), {
               span: FIVE_HOURS / 1000,
-              display: `${used5h.toFixed(2)} / ${cap5h.toFixed(2)} credits${requestsLeft5h !== null ? ` · ~${requestsLeft5h.toLocaleString()} left` : ""}`,
-              ...(requestsLeft5h !== null ? {
-                note: `At your recent average of ${avgCredit5h.toFixed(2)} credits per request, about ${requestsLeft5h.toLocaleString()} requests remain in this window.`,
-              } : {}),
-              ...(rollingReset(d.oldest_5h, FIVE_HOURS) ? { resetsAt: rollingReset(d.oldest_5h, FIVE_HOURS) } : {}),
+              ...(reset5h ? { resetsAt: reset5h } : {}),
             })
           : null
-        const window7d = cap7d > 0
-          ? windowOf("7 days", used7d, cap7d, "credits", {
+        const window7d = has7d
+          ? shareWindow("7 days", pctOf("window_7d_used_pct", d.cost_7d_micros, d.credits_per_week_micros), {
               span: SEVEN_DAYS / 1000,
-              display: `${used7d.toFixed(2)} / ${cap7d.toFixed(2)} credits`,
-              ...(rollingReset(d.oldest_7d, SEVEN_DAYS) ? { resetsAt: rollingReset(d.oldest_7d, SEVEN_DAYS) } : {}),
+              ...(reset7d ? { resetsAt: reset7d } : {}),
             })
           : null
-        const monthWindow = included > 0
-          ? windowOf("Month", spent, included, "credits", {
-              display: `${remaining.toFixed(2)} credits left of ${included.toFixed(2)}`,
+        const remainingMicros = Number(d.credits_remaining_micros || 0)
+        const includedMicros = Number(d.credits_included_micros || 0)
+        const monthWindow = hasPlan
+          ? shareWindow("Plan", pctOf("plan_used_pct", includedMicros - remainingMicros, includedMicros), {
               ...(periodEnd ? { resetsAt: periodEnd } : {}),
             })
           : {
-              // Welcome-credit accounts have no monthly plan credits, so a percentage
-              // against $0 would be nonsense. Magpie's balance-shaped window
-              // says exactly what is left.
-              name: "Month",
-              balance: remaining,
-              unit: "credits",
-              display: `${remaining.toFixed(2)} credits remaining`,
+              // No plan: there is no share to show. Point to the plans
+              // instead of inventing a percentage of nothing.
+              name: "Plan",
+              display: "No plan · openkodo.dev/pricing",
             }
         const requestUsed = Number(d.model_window?.used ?? d.requests_5h ?? 0)
         const requestLimit = Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0)
-        const requestWindow = windowOf(
-          d.model_window?.model ? `Requests / 5h · ${d.model_window.model}` : "Requests / 5h",
-          requestUsed,
-          requestLimit,
-          "requests",
-          {
-            span: FIVE_HOURS / 1000,
-            display: `${requestUsed.toLocaleString()} / ${requestLimit.toLocaleString()}`,
-            ...(d.model_window?.model ? { models: [d.model_window.model] } : {}),
-          },
-        )
+        // The request guardrail is a count, not money, so it keeps its numbers.
+        const requestWindow = requestLimit > 0
+          ? {
+              name: d.model_window?.model ? `Requests / 5h · ${d.model_window.model}` : "Requests / 5h",
+              used: truncPct((100 * requestUsed) / requestLimit),
+              amount: requestUsed,
+              limit: requestLimit,
+              unit: "requests",
+              span: FIVE_HOURS / 1000,
+              display: `${requestUsed.toLocaleString()} / ${requestLimit.toLocaleString()}`,
+              ...(d.model_window?.model ? { models: [d.model_window.model] } : {}),
+            }
+          : null
         return {
           plan: d.plan,
           user: d.email,
