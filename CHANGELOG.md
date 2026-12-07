@@ -2,6 +2,21 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## 0.3.5
+
+- Show every window as **% used**: 5 hours, 7 days and the plan. No credit
+  or dollar figures, and no per-request estimate. A plan is not a balance
+  for any mix of models; each model's limit is the whole plan on that model.
+- Windows are fixed blocks counted from the plan period start. Reset times
+  come from `resets_5h_at` / `resets_7d_at`; older servers fall back to the
+  block start plus the window length.
+- Percentages are truncated, never rounded (0.05% stays 0.05%; 99.96% reads
+  99.9%).
+- The monthly window is now called **Plan**. An account without a plan shows
+  "No plan" instead of a percentage of nothing.
+- The offline fallback cards list only the open models and MiniMax M4; every
+  other model comes from the live catalogue.
+
 ## 0.3.4
 
 - Advertise the full effort range the API now returns: `low` through

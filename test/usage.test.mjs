@@ -41,7 +41,7 @@ function stubRoutes(routes) {
 const plugin = async () => (await OpenKodoAuthPlugin())
 const authed = async () => ({ key: KEY })
 
-test("cloud auth: three spend windows plus the request guardrail", async () => {
+test("windows are shares of the plan with fixed-block reset times", async () => {
   stubFetch({
     email: "go@example.com",
     plan: "Go",
@@ -51,8 +51,13 @@ test("cloud auth: three spend windows plus the request guardrail", async () => {
     cost_5h_micros: 4_200_000,
     credits_per_week_micros: 50_000_000,
     cost_7d_micros: 18_900_000,
+    plan_used_pct: 26.6,
+    window_5h_used_pct: 16.8,
+    window_7d_used_pct: 37.8,
     oldest_5h: "2026-11-18T15:00:00Z",
     oldest_7d: "2026-11-14T09:30:00Z",
+    resets_5h_at: "2026-11-18T20:00:00Z",
+    resets_7d_at: "2026-11-21T09:30:00Z",
     period_end: "2026-12-18T00:00:00Z",
     requests_5h: 120,
     requests_limit_5h: 60_000,
@@ -65,45 +70,32 @@ test("cloud auth: three spend windows plus the request guardrail", async () => {
   assert.equal(usage.plan, "Go")
   assert.deepEqual(
     usage.windows.map((w) => w.name),
-    ["5 hours", "7 days", "Month", "Requests / 5h"],
+    ["5 hours", "7 days", "Plan", "Requests / 5h"],
   )
 
-  const [five, seven, month] = usage.windows
-  assert.match(five.display, /^4\.20 \/ 25\.00 credits/)
-  assert.match(five.display, /~594 left$/)
-  assert.equal(five.limit, 25)
-  assert.equal(five.amount, 4.2)
+  const [five, seven, plan] = usage.windows
+  assert.equal(five.display, "16.8% used")
   assert.equal(five.used, 16.8)
-  assert.equal(five.unit, "credits")
-  assert.match(five.note, /about 594 requests remain/)
+  assert.equal(five.limit, 100)
+  assert.equal(five.unit, "%")
   // Magpie's span is seconds, not milliseconds.
   assert.equal(five.span, 5 * 60 * 60)
-  // Rolling: the oldest 5h spend ages out five hours after it happened.
   assert.equal(five.resetsAt, "2026-11-18T20:00:00.000Z")
 
-  assert.equal(seven.display, "18.90 / 50.00 credits")
-  assert.equal(seven.amount, 18.9)
-  assert.equal(seven.used, 37.8)
-  assert.equal(seven.unit, "credits")
+  assert.equal(seven.display, "37.8% used")
   assert.equal(seven.span, 7 * 24 * 60 * 60)
   assert.equal(seven.resetsAt, "2026-11-21T09:30:00.000Z")
 
-  assert.equal(month.display, "73.40 credits left of 100.00")
-  assert.equal(month.amount, 26.6)
-  assert.equal(month.limit, 100)
-  assert.equal(month.used, 26.6)
-  assert.equal(month.unit, "credits")
-  assert.equal(month.resetsAt, "2026-12-18T00:00:00.000Z")
+  assert.equal(plan.display, "26.6% used")
+  assert.equal(plan.resetsAt, "2026-12-18T00:00:00.000Z")
 
   const requests = usage.windows.find((w) => w.name.startsWith("Requests"))
   assert.equal(requests.amount, 120)
   assert.equal(requests.limit, 60_000)
-  assert.equal(requests.used, 0.2)
   assert.equal(requests.unit, "requests")
-  assert.equal(requests.span, 5 * 60 * 60)
 })
 
-test("plan credits are shown as credits, not dollars, with a request estimate", async () => {
+test("no window shows credits, dollars or a per-request estimate", async () => {
   stubFetch({
     email: "go@example.com",
     plan: "Go",
@@ -119,39 +111,45 @@ test("plan credits are shown as credits, not dollars, with a request estimate", 
   })
   const p = await plugin()
   const usage = await p.auth.usage(authed)
-  const five = usage.windows.find((w) => w.name === "5 hours")
-  assert.equal(five.unit, "credits")
-  assert.match(five.display, /^12\.50 \/ 25\.00 credits/)
-  assert.match(five.display, /~100 left$/)
-  assert.match(five.note, /about 100 requests remain/)
+  for (const w of usage.windows) {
+    assert.ok(!/credit|\$/i.test(w.display), `${w.name} shows money: ${w.display}`)
+    assert.equal(w.note, undefined, `${w.name} carries a note`)
+  }
+  // Older servers without the *_pct fields: computed from the micros.
+  assert.equal(usage.windows.find((w) => w.name === "5 hours").display, "50% used")
+  assert.equal(usage.windows.find((w) => w.name === "Plan").display, "12.5% used")
 })
 
-test("money is rounded to cents, never raw floating point", async () => {
+test("percentages are truncated, never rounded", async () => {
   stubFetch({
     email: "go@example.com",
     plan: "Go",
-    credits_remaining_micros: 73_400_000,
+    credits_remaining_micros: 99_950_000,
     credits_included_micros: 100_000_000,
     credits_per_5h_micros: 25_000_000,
-    cost_5h_micros: 4_200_001,
-    credits_per_week_micros: 0,
+    cost_5h_micros: 1,
+    credits_per_week_micros: 50_000_000,
     cost_7d_micros: 0,
+    plan_used_pct: 0.05,
+    window_5h_used_pct: 99.96,
+    window_7d_used_pct: 0.5,
     requests_5h: 0,
     requests_limit_5h: 0,
     model_window: {},
   })
   const p = await plugin()
   const usage = await p.auth.usage(authed)
-  for (const w of usage.windows) {
-    assert.ok(!/\.\d{3,}/.test(w.display), `${w.name} leaked precision: ${w.display}`)
-  }
+  const by = Object.fromEntries(usage.windows.map((w) => [w.name, w.display]))
+  assert.equal(by["Plan"], "0.05% used")
+  assert.equal(by["5 hours"], "99.9% used")
+  assert.equal(by["7 days"], "0.5% used")
 })
 
-test("welcome-credit accounts do not claim a zero-dollar pool", async () => {
+test("an account without a plan does not show a share of nothing", async () => {
   stubFetch({
     email: "new@example.com",
     plan: "No plan",
-    credits_remaining_micros: 9_950_000,
+    credits_remaining_micros: 0,
     credits_included_micros: 0,
     credits_per_5h_micros: 0,
     cost_5h_micros: 0,
@@ -163,16 +161,13 @@ test("welcome-credit accounts do not claim a zero-dollar pool", async () => {
   })
   const p = await plugin()
   const usage = await p.auth.usage(authed)
-  const month = usage.windows.find((w) => w.name === "Month")
-  assert.equal(month.display, "9.95 credits remaining")
-  assert.equal(month.balance, 9.95)
-  assert.equal(month.unit, "credits")
-  assert.equal(month.used, undefined)
-  assert.equal(month.limit, undefined)
+  const plan = usage.windows.find((w) => w.name === "Plan")
+  assert.match(plan.display, /^No plan/)
+  assert.equal(plan.used, undefined)
   assert.equal(usage.windows.some((w) => w.name === "5 hours"), false)
 })
 
-test("a window with no spend has nothing to expire", async () => {
+test("an old server's block start still gives the block end", async () => {
   stubFetch({
     email: "go@example.com",
     plan: "Go",
@@ -182,7 +177,7 @@ test("a window with no spend has nothing to expire", async () => {
     cost_5h_micros: 0,
     credits_per_week_micros: 50_000_000,
     cost_7d_micros: 0,
-    oldest_5h: null,
+    oldest_5h: "2026-11-18T15:00:00Z",
     oldest_7d: null,
     requests_5h: 0,
     requests_limit_5h: 60_000,
@@ -190,9 +185,8 @@ test("a window with no spend has nothing to expire", async () => {
   })
   const p = await plugin()
   const usage = await p.auth.usage(authed)
-  for (const w of usage.windows.filter((w) => w.name === "5 hours" || w.name === "7 days")) {
-    assert.equal(w.resetsAt, undefined, `${w.name} invented a reset time`)
-  }
+  assert.equal(usage.windows.find((w) => w.name === "5 hours").resetsAt, "2026-11-18T20:00:00.000Z")
+  assert.equal(usage.windows.find((w) => w.name === "7 days").resetsAt, undefined)
 })
 
 test("an expired key is reported as needing sign-in again", async () => {
