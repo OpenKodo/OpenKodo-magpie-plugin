@@ -6,7 +6,8 @@
 
 const ID = "openkodo"
 const BASE = "https://api.openkodo.dev/v1"
-const ICON = "https://openkodo.dev/favicon.svg"
+const ICON = "https://openkodo.dev/openkodo-logo.svg"
+const WEBSITE = "https://openkodo.dev"
 const PUBLIC_MODELS = "https://api.openkodo.dev/api/public/models"
 const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 
@@ -32,37 +33,109 @@ const FALLBACK = {
   "MiniMax-M4": { name: "MiniMax M4", context: 1_000_000, output: 131_072, input: 0.8, outputPrice: 3.1, cache: 0.05, efforts: ["low", "medium", "high", "max"], vision: true },
 }
 
-const effortsOf = (m) => {
-  const list = m?.reasoning?.efforts ?? m?.reasoning_efforts
-  return Array.isArray(list) ? list.map(String).filter(Boolean) : []
-}
-
 // Magpie turns each variant into an OpenCode reasoning level. "none" is a
 // real level for the DeepSeek models, so it stays in the list: selecting it
 // is the off switch.
 const variantsOf = (efforts) =>
   Object.fromEntries(efforts.map((effort) => [effort, { reasoningEffort: effort }]))
 
-const modalitiesOf = (m) => {
-  const input = m?.architecture?.input_modalities
-  return Array.isArray(input) && input.length ? input.map(String) : ["text"]
+const hasCapability = (m, name) => {
+  const caps = m?.capabilities
+  if (Array.isArray(caps)) return caps.map(String).includes(name)
+  if (caps && typeof caps === "object") return caps[name] === true
+  return false
 }
 
-const modelRecord = ({ name, context, output, input, outputPrice, cache, efforts, inputModalities, reasoning }) => {
+const toolCallOf = (m) => {
+  const caps = m?.capabilities
+  if (Array.isArray(caps)) {
+    const list = caps.map(String)
+    if (list.some((c) => c === "tools" || c === "tool_call" || c === "toolcall" || c === "function_calling" || c === "function-calling")) return true
+    // A declared capability list without any tool entry means no tool support;
+    // a missing list keeps the historical default below.
+    if (list.length) return false
+  }
+  if (caps && typeof caps === "object") {
+    if (caps.toolcall === false || caps.tool_call === false || caps.tools === false) return false
+    if (caps.toolcall === true || caps.tool_call === true || caps.tools === true) return true
+  }
+  if (m?.tool_call === false || m?.toolcall === false || m?.supports_tools === false) return false
+  if (m?.tool_call === true || m?.toolcall === true || m?.supports_tools === true) return true
+  return true
+}
+
+const protocolsOf = (m) => {
+  const also = []
+  if (hasCapability(m, "anthropic")) also.push("@ai-sdk/anthropic")
+  if (hasCapability(m, "responses")) also.push("@ai-sdk/openai")
+  return also
+}
+
+const modalitiesOf = (m) => {
+  const declared = m?.architecture?.input_modalities
+  const input = (Array.isArray(declared) && declared.length ? declared.map(String) : []).filter(Boolean)
+  // Public catalog models declare vision through capabilities instead of
+  // architecture.input_modalities; both spellings mean image input.
+  if ((hasCapability(m, "vision") || hasCapability(m, "image")) && !input.includes("image")) input.push("image")
+  // A vision/image declaration adds image input to a chat model's text input;
+  // it never replaces it.
+  if (input.includes("image") && !input.includes("text")) input.unshift("text")
+  return input.length ? input : ["text"]
+}
+
+const isUsableModel = (m) => {
+  const kind = typeof m?.kind === "string" ? m.kind.trim() : ""
+  if (kind && kind !== "chat") return false
+  if (m?.is_active === false) return false
+  if (m?.coming_soon === true) return false
+  return true
+}
+
+// Descriptor fields win over the public catalog, except null/undefined/blank
+// values, which must never erase a valid catalog value.
+const mergeModel = (catalogModel, descriptor) => {
+  const out = { ...(catalogModel ?? {}) }
+  for (const [key, value] of Object.entries(descriptor ?? {})) {
+    if (value === null || value === undefined) continue
+    if (typeof value === "string" && !value.trim()) continue
+    out[key] = value
+  }
+  return out
+}
+
+const modelRecord = ({ name, context, output, input, outputPrice, cache, cacheWrite, efforts, inputModalities, reasoning, toolCall, also }) => {
   const levels = efforts ?? []
   const thinks = reasoning ?? levels.length > 0
   const ctx = context || 1_000_000
+  const modalities = inputModalities.length ? inputModalities : ["text"]
+  const attachment = modalities.includes("image")
+  const toolcall = toolCall ?? true
   return {
     name,
+    context: ctx,
+    output: output || 131_072,
     limit: { context: ctx, input: ctx, output: output || 131_072 },
-    cost: { input, output: outputPrice, cache: { read: cache } },
-    tool_call: true,
-    attachment: inputModalities.includes("image"),
-    modalities: { input: inputModalities.length ? inputModalities : ["text"], output: ["text"] },
+    cost: {
+      input,
+      output: outputPrice,
+      cache: { read: cache, ...(cacheWrite === undefined || cacheWrite === null ? {} : { write: cacheWrite }) },
+    },
+    // Config readers use the top-level flags. Model hooks use capabilities.
+    reasoning: thinks,
+    tool_call: toolcall,
+    attachment,
+    capabilities: {
+      reasoning: thinks,
+      toolcall,
+      attachment,
+      input: Object.fromEntries(["text", "image", "audio", "video", "pdf"].map((k) => [k, modalities.includes(k)])),
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+    },
+    modalities: { input: modalities, output: ["text"] },
     // OpenCode reads `reasoning`/`variants`; magpie's internalOf folds them
     // into capabilities.reasoning. Both hosts then see the same levels.
-    ...(thinks ? { reasoning: true } : {}),
     ...(levels.length ? { variants: variantsOf(levels) } : {}),
+    ...(also?.length ? { also } : {}),
   }
 }
 
@@ -85,9 +158,14 @@ const fallbackModels = () =>
 
 const keyOf = (auth) => String(auth?.key ?? auth?.access ?? "").trim()
 
-async function fetchUsage(key) {
+async function fetchUsage(key, signal) {
+  const timeout = AbortSignal.timeout(15_000)
+  const combined = signal
+    ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal)
+    : timeout
   const res = await fetch(USAGE, {
     headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    signal: combined,
   })
   const body = await res.json().catch(() => ({}))
   if (!res.ok) {
@@ -124,60 +202,49 @@ async function fetchModels(key, signal) {
   const out = {}
   for (const descriptor of models) {
     const id = descriptor.code || descriptor.id
-    const m = { ...byID.get(id), ...descriptor }
+    const m = mergeModel(byID.get(id), descriptor)
+    if (!isUsableModel(m)) continue
     const declared = m.reasoning?.efforts ?? m.reasoning_efforts
     const efforts = Array.isArray(declared) ? [...new Set(declared.filter(e => typeof e === "string" && e.trim()))] : []
     const reasoning = efforts.length > 0 || m.reasoning === true || m.reasoning?.supported === true
-      || m.capabilities?.reasoning === true || (Array.isArray(m.capabilities) && m.capabilities.includes("reasoning"))
+      || hasCapability(m, "reasoning")
     // `limit` is the shape OpenCode/Magpie read. Keep context/output at the
     // top level too: older OpenCode hosts read those.
     const context = m.context_length ?? m.limit?.context ?? m.context_window ?? 1_000_000
     const output = m.max_completion_tokens ?? m.max_output_tokens ?? m.limit?.output ?? m.max_output ?? 131_072
     const inputModalities = modalitiesOf(m)
-    out[id] = {
+    const cacheWriteMicros = m.offpeak_cache_write_price_micros_per_mtok ?? m.cache_write_price_micros_per_mtok
+    out[id] = modelRecord({
       name: m.name || id,
       context,
       output,
-      limit: { context, input: context, output },
-      // Config readers use the top-level flag. Model hooks use capabilities.
+      // Show the standard (off-peak) list rate for most of the day, not the
+      // peak rate.
+      input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
+      outputPrice: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
+      cache: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000,
+      ...(cacheWriteMicros === undefined || cacheWriteMicros === null || cacheWriteMicros === ""
+        ? {}
+        : { cacheWrite: Number(cacheWriteMicros) / 1_000_000 }),
+      efforts,
+      inputModalities,
       reasoning,
-      capabilities: {
-        reasoning,
-        toolcall: true,
-        attachment: inputModalities.includes("image"),
-        input: Object.fromEntries(["text", "image", "audio", "video", "pdf"].map((k) => [k, inputModalities.includes(k)])),
-        output: { text: true, image: false, audio: false, video: false, pdf: false },
-      },
-      modalities: { input: inputModalities, output: ["text"] },
-      tool_call: true,
-      attachment: inputModalities.includes("image"),
-      ...(efforts.length ? { variants: variantsOf(efforts) } : {}),
-      cost: {
-        // Show the standard (off-peak) list rate for most of the day, not the
-        // peak rate.
-        input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
-        output: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
-        cache: { read: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000 },
-      },
-    }
+      toolCall: toolCallOf(m),
+      also: protocolsOf(m),
+    })
   }
 
   return Object.keys(out).length ? out : fallbackModels()
 }
 
 export const OpenKodoAuthPlugin = async () => {
-  // The last key the host validated. provider.models() has no credential
-  // argument, so this is what lets it read the authenticated descriptor (the
-  // only source that carries reasoning.efforts) instead of the public
-  // catalog. Per plugin instance, so tests and hosts never share a key.
-  let sessionKey = ""
-
   return {
   config: async (cfg) => {
     cfg.provider ??= {}
     const p = (cfg.provider[ID] ??= {})
     p.name ??= "OpenKodo"
     p.icon ??= ICON
+    p.website ??= WEBSITE
     p.npm ??= "@ai-sdk/openai-compatible"
     p.api ??= BASE
     p.models = { ...fallbackModels(), ...(p.models ?? {}) }
@@ -187,9 +254,14 @@ export const OpenKodoAuthPlugin = async () => {
     id: ID,
     async models(provider, { auth, signal } = {}) {
       try {
-        return await fetchModels(keyOf(auth) || sessionKey, signal)
+        // Strictly the credential handed to this call: a shared closure key
+        // would let one account's listing ride on another account's sign-in.
+        return await fetchModels(keyOf(auth), signal)
       } catch {
-        return provider?.models && Object.keys(provider.models).length ? provider.models : fallbackModels()
+        if (provider?.models && Object.keys(provider.models).length) return provider.models
+        const fallback = fallbackModels()
+        fallback[Symbol.for("magpie.fellBack")] = true
+        return fallback
       }
     },
   },
@@ -199,6 +271,7 @@ export const OpenKodoAuthPlugin = async () => {
     // magpie reads the provider mark from auth.icon, not from config.provider.
     // Declaring it here is what turns the generic provider box into our logo.
     icon: ICON,
+    website: WEBSITE,
 
     methods: [
       {
@@ -214,13 +287,12 @@ export const OpenKodoAuthPlugin = async () => {
             validate: (v) => (String(v ?? "").trim().startsWith("ok_live_") ? undefined : "Enter an OpenKodo API key"),
           },
         ],
-        async authorize(inputs) {
+        async authorize(inputs, opts) {
           const key = String(inputs?.apiKey ?? "").trim()
           if (!key.startsWith("ok_live_")) return { type: "failed", error: "Enter an OpenKodo API key" }
           try {
-            const usage = await fetchUsage(key)
-            if (!usage?.plan) throw new Error("OpenKodo usage response was not valid")
-            sessionKey = key
+            const usage = await fetchUsage(key, opts?.signal)
+            if (!usage || typeof usage !== "object") throw new Error("OpenKodo usage response was not valid")
             return {
               type: "success",
               key,
@@ -237,30 +309,35 @@ export const OpenKodoAuthPlugin = async () => {
       const auth = await getAuth()
       const key = keyOf(auth)
       if (!key) return {}
-      sessionKey = key
       return { baseURL: BASE, apiKey: key }
     },
 
-    async usage(getAuth) {
+    async usage(getAuth, _provider, opts) {
       const auth = await getAuth()
       const key = keyOf(auth)
       if (!key) return { error: "not signed in", signIn: "expired" }
       try {
-        const d = await fetchUsage(key)
+        const d = await fetchUsage(key, opts?.signal)
         // A plan is not a dollar balance for any mix of models: each model's
         // monthly limit is the whole plan spent on that model. So every window
         // is shown as a share used, never as credits or dollars.
+        const timeMs = (t) => {
+          if (t === null || t === undefined || t === "") return undefined
+          let ms
+          if (typeof t === "number" || /^\d+$/.test(String(t).trim())) {
+            const n = Number(t)
+            if (!Number.isFinite(n) || n <= 0) return undefined
+            ms = n < 1e12 ? n * 1e3 : n
+          } else {
+            ms = new Date(t).getTime()
+          }
+          if (!Number.isFinite(ms)) return undefined
+          const date = new Date(ms)
+          return Number.isNaN(date.getTime()) || date.getUTCFullYear() <= 1 ? undefined : ms
+        }
         const truncPct = (v) => {
           const x = Math.max(0, Math.min(100, Number(v) || 0))
           return Math.floor(x * 100 + 1e-9) / 100
-        }
-        // Truncated, never rounded: 0.05% stays 0.05%, 99.96% never reads 100%.
-        const showPct = (x) => {
-          if (x <= 0) return "0"
-          if (x >= 100) return "100"
-          if (x < 0.01) return "<0.01"
-          const dp = x < 10 ? 2 : 1
-          return (Math.floor(x * 10 ** dp + 1e-9) / 10 ** dp).toFixed(dp).replace(/\.?0+$/, "")
         }
         const pctOf = (field, used, limit) => {
           if (d[field] !== undefined && d[field] !== null) return truncPct(d[field])
@@ -268,54 +345,54 @@ export const OpenKodoAuthPlugin = async () => {
           const l = Number(limit || 0)
           return l > 0 ? truncPct((100 * u) / l) : 0
         }
-        const iso = (t) => (t ? new Date(t).toISOString() : undefined)
+        const iso = (t) => {
+          const ms = timeMs(t)
+          return ms === undefined ? undefined : new Date(ms).toISOString()
+        }
         // Older servers sent only the block start (oldest_*); the block ends
         // one window later.
-        const blockEnd = (resets, start, span) =>
-          iso(resets) ?? (start ? new Date(new Date(start).getTime() + span).toISOString() : undefined)
+        const blockEnd = (resets, start, span) => {
+          const resetMs = timeMs(resets)
+          if (resetMs !== undefined) return { resetsAt: new Date(resetMs).toISOString(), span: Math.round(span / 1e3) }
+          const startMs = timeMs(start)
+          if (startMs !== undefined) return { resetsAt: new Date(startMs + span).toISOString(), span: Math.round(span / 1e3) }
+          return { span: Math.round(span / 1e3) }
+        }
 
         const periodEnd = iso(d.period_end)
-        const has5h = Number(d.credits_per_5h_micros || 0) > 0
-        const has7d = Number(d.credits_per_week_micros || 0) > 0
-        const hasPlan = Number(d.credits_included_micros || 0) > 0
+        const hasPct = (field) => d[field] !== null && d[field] !== undefined && Number.isFinite(Number(d[field]))
+        const has5h = hasPct("window_5h_used_pct") || Number(d.credits_per_5h_micros || 0) > 0
+        const has7d = hasPct("window_7d_used_pct") || Number(d.credits_per_week_micros || 0) > 0
+        const hasPlan = hasPct("plan_used_pct") || Number(d.credits_included_micros || 0) > 0
 
         // Magpie's UsageWindow contract: `used` is a 0–100 percentage and
         // `span` is in seconds. Amount and limit are the same percentage.
         const shareWindow = (name, used, extra = {}) => ({
           name,
           used,
-          amount: used,
-          limit: 100,
-          unit: "%",
-          display: `${showPct(used)}% used`,
           ...extra,
         })
         const reset5h = blockEnd(d.resets_5h_at, d.oldest_5h, FIVE_HOURS)
         const reset7d = blockEnd(d.resets_7d_at, d.oldest_7d, SEVEN_DAYS)
         const window5h = has5h
           ? shareWindow("5 hours", pctOf("window_5h_used_pct", d.cost_5h_micros, d.credits_per_5h_micros), {
-              span: FIVE_HOURS / 1000,
-              ...(reset5h ? { resetsAt: reset5h } : {}),
+              ...reset5h,
             })
           : null
         const window7d = has7d
           ? shareWindow("7 days", pctOf("window_7d_used_pct", d.cost_7d_micros, d.credits_per_week_micros), {
-              span: SEVEN_DAYS / 1000,
-              ...(reset7d ? { resetsAt: reset7d } : {}),
+              ...reset7d,
             })
           : null
         const remainingMicros = Number(d.credits_remaining_micros || 0)
         const includedMicros = Number(d.credits_included_micros || 0)
+        const spanMonth = 30 * 24 * 3600
         const monthWindow = hasPlan
           ? shareWindow("Plan", pctOf("plan_used_pct", includedMicros - remainingMicros, includedMicros), {
+              span: spanMonth,
               ...(periodEnd ? { resetsAt: periodEnd } : {}),
             })
-          : {
-              // No plan: there is no share to show. Point to the plans
-              // instead of inventing a percentage of nothing.
-              name: "Plan",
-              display: "No plan · openkodo.dev/pricing",
-            }
+          : null
         const requestUsed = Number(d.model_window?.used ?? d.requests_5h ?? 0)
         const requestLimit = Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0)
         // The request guardrail is a count, not money, so it keeps its numbers.
@@ -326,18 +403,20 @@ export const OpenKodoAuthPlugin = async () => {
               amount: requestUsed,
               limit: requestLimit,
               unit: "requests",
+              aside: true,
               span: FIVE_HOURS / 1000,
-              display: `${requestUsed.toLocaleString()} / ${requestLimit.toLocaleString()}`,
+              display: `${requestUsed.toLocaleString("en-US")} / ${requestLimit.toLocaleString("en-US")}`,
               ...(d.model_window?.model ? { models: [d.model_window.model] } : {}),
             }
           : null
         return {
           plan: d.plan,
           user: d.email,
+          signIn: "renewed",
           windows: [
             ...(window5h ? [window5h] : []),
             ...(window7d ? [window7d] : []),
-            monthWindow,
+            ...(monthWindow ? [monthWindow] : []),
             ...(requestWindow ? [requestWindow] : []),
           ].filter(Boolean),
         }

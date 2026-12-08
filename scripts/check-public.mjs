@@ -10,10 +10,11 @@
 // PUBLIC_DENYLIST environment variable. The list is deliberately not committed:
 // this script must stay safe to publish.
 
-import { readFileSync, readdirSync, statSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { join, relative } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const ROOT = new URL("..", import.meta.url).pathname
+const ROOT = fileURLToPath(new URL("..", import.meta.url))
 
 const PUBLIC_FILES = [
   "index.mjs",
@@ -21,6 +22,8 @@ const PUBLIC_FILES = [
   "v2.mjs",
   "README.md",
   "CHANGELOG.md",
+  "CONTRIBUTING.md",
+  "PUBLISHING.md",
   "package.json",
   "package-lock.json",
 ]
@@ -29,7 +32,8 @@ function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name)
     if (statSync(path).isDirectory()) walk(path, out)
-    else if (/\.(mjs|js|md|json|yml|yaml)$/.test(name)) out.push(path)
+    else if (/\.(mjs|js|md|json|yml|yaml)$/.test(name) || name === "CODEOWNERS")
+      out.push(path)
   }
   return out
 }
@@ -37,6 +41,7 @@ function walk(dir, out = []) {
 const files = [
   ...PUBLIC_FILES.map((name) => join(ROOT, name)),
   ...walk(join(ROOT, "test")),
+  ...(existsSync(join(ROOT, ".github")) ? walk(join(ROOT, ".github")) : []),
 ]
 
 const checks = [
@@ -47,10 +52,22 @@ const checks = [
   {
     label: "commercial pricing detail",
     re: /\b(?:multiplier|credit rate|upstream|supplier|wholesale|margin|CCR|invoice|RMB|CNY|cost card)\b/gi,
+    // PUBLISHING.md lists these terms only to forbid committing them.
+    allowFile: (file) => relative(ROOT, file) === "PUBLISHING.md",
+    allowLine: (line) => /cost cards,|multipliers, margins|supplier names|cost-card/.test(line),
   },
   {
     label: "backend / infrastructure detail",
     re: /\b(?:gateway|database|postgres|psql|docker|redis|ssh|api\/admin|admin\/|secrets\.|settings\.)\b/gi,
+    // PUBLISHING.md lists these terms only to forbid committing them.
+    // GitHub Actions references like secrets.NAME are public workflow syntax,
+    // not a committed settings file.
+    allowFile: (file) =>
+      relative(ROOT, file) === "PUBLISHING.md" ||
+      relative(ROOT, file).startsWith(".github/"),
+    allowLine: (line, match) =>
+      /database or host names|admin paths/.test(line) ||
+      (match === "secrets." && /secrets\.\$?(?:\{|\w)/.test(line)),
   },
   {
     label: "IP address",
@@ -111,8 +128,13 @@ for (const file of files) {
     const line = lines[i].replace(PUBLIC_MODEL_IDS, "")
     if (allowLine(line)) continue
     for (const check of checks) {
+      if (check.allowFile?.(file) && check.allowLine?.(line)) continue
       check.re.lastIndex = 0
-      const match = check.re.exec(line)
+      let match
+      while ((match = check.re.exec(line)) !== null) {
+        if (check.allowFile?.(file) && check.allowLine?.(line, match[0])) continue
+        break
+      }
       if (!match) continue
       if (check.allow?.(match[0])) continue
       console.error(`${relative(ROOT, file)}:${i + 1}: ${check.label}: ${match[0]}`)

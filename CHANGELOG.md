@@ -85,8 +85,6 @@ All notable changes to this package. Versioned independently of OpenKodo.
 - Show the per-model five-hour request window the account is closest to
   filling, instead of the plan-wide anti-abuse counter.
 
-# Changelog
-
 ## 0.1.0
 
 - Initial OpenKodo provider for OpenCode and magpie.

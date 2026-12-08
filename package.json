@@ -14,7 +14,8 @@
   "main": "./v1.mjs",
   "exports": {
     ".": "./v2.mjs",
-    "./plugin": "./v1.mjs"
+    "./plugin": "./v1.mjs",
+    "./server": "./v1.mjs"
   },
   "files": [
     "index.mjs",
