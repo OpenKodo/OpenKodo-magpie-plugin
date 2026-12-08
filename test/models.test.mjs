@@ -19,6 +19,7 @@ const publicCatalog = {
     offpeak_input_price_micros_per_mtok: 660_000,
     offpeak_output_price_micros_per_mtok: 1_980_000,
     offpeak_cached_input_price_micros_per_mtok: 22_000,
+    offpeak_cache_write_price_micros_per_mtok: 27_500,
   }, { code: "public-only", name: "Public only" }],
 }
 const privateCatalog = { data: [{ id: MODEL, reasoning: { efforts: EFFORTS } }] }
@@ -61,7 +62,7 @@ test("1.x models uses account descriptors and retains public prices and limits",
   assert.equal(models[MODEL].limit.context, 1_000_000)
   assert.equal(models[MODEL].limit.input, 1_000_000)
   assert.equal(models[MODEL].output, 131_072)
-  assert.deepEqual(models[MODEL].cost, { input: 0.66, output: 1.98, cache: { read: 0.022 } })
+  assert.deepEqual(models[MODEL].cost, { input: 0.66, output: 1.98, cache: { read: 0.022, write: 0.0275 } })
   assert.equal(calls.find(call => call.url === PRIVATE).init.headers.Authorization, `Bearer ${KEY}`)
   assert.equal(calls.find(call => call.url === PUBLIC).init.headers.Authorization, undefined)
   assert.ok(calls.every(call => call.init.signal === signal))
@@ -92,6 +93,9 @@ for (const [name, response] of [
     assert.equal(models[MODEL].capabilities.reasoning, true)
     assert.equal(models[MODEL].variants, undefined)
     assert.ok(models["public-only"])
+    // The public catalog answered, so this is a degraded listing rather than
+    // the offline fallback: no fellBack mark, and no account-only efforts.
+    assert.equal(models[Symbol.for("magpie.fellBack")], undefined)
   })
 }
 
@@ -112,11 +116,146 @@ test("authenticated metadata survives a public catalog failure", async (t) => {
   assertReasoning(models[MODEL])
 })
 
+test("public catalog vision capabilities produce image input and attachment", async (t) => {
+  const catalog = {
+    models: [
+      { code: "vision-array", name: "Vision array", capabilities: ["text", "vision"] },
+      { code: "image-array", name: "Image array", capabilities: ["image"] },
+      { code: "vision-object", name: "Vision object", capabilities: { vision: true } },
+      { code: "image-object", name: "Image object", capabilities: { image: true } },
+      { code: "text-only", name: "Text only", capabilities: { vision: false, image: false } },
+    ],
+  }
+  stubCatalogs(t, new Error("offline"), catalog)
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({})
+  for (const id of ["vision-array", "image-array", "vision-object", "image-object"]) {
+    assert.equal(models[id].attachment, true, id)
+    assert.equal(models[id].capabilities.attachment, true, id)
+    assert.ok(models[id].modalities.input.includes("image"), id)
+    assert.deepEqual(models[id].modalities.input, ["text", "image"], id)
+    assert.equal(models[id].capabilities.input.image, true, id)
+  }
+  assert.equal(models["text-only"].attachment, false)
+  assert.deepEqual(models["text-only"].modalities.input, ["text"])
+})
+
+test("non-chat, inactive and coming-soon models are filtered and tool support follows declarations", async (t) => {
+  const catalog = {
+    models: [
+      { code: "video-model", name: "Video", kind: "video" },
+      { code: "image-model", name: "Image", kind: "image" },
+      { code: "inactive-model", name: "Inactive", is_active: false },
+      { code: "coming-model", name: "Coming", coming_soon: true },
+      { code: "chat-tools", name: "Chat tools", kind: "chat", capabilities: ["tools"] },
+      { code: "chat-function", name: "Chat function", kind: "chat", capabilities: ["function_calling"] },
+      { code: "chat-text", name: "Chat text", kind: "chat", capabilities: ["text", "reasoning"] },
+      { code: "chat-plain", name: "Chat plain", kind: "chat" },
+      { code: "chat-no-tools-object", name: "No tools", kind: "chat", capabilities: { toolcall: false, reasoning: false } },
+    ],
+  }
+  stubCatalogs(t, new Error("offline"), catalog)
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({})
+  assert.deepEqual(Object.keys(models).sort(), ["chat-function", "chat-no-tools-object", "chat-plain", "chat-text", "chat-tools"])
+  assert.equal(models["chat-tools"].tool_call, true)
+  assert.equal(models["chat-tools"].capabilities.toolcall, true)
+  assert.equal(models["chat-function"].tool_call, true)
+  assert.equal(models["chat-text"].tool_call, false)
+  assert.equal(models["chat-text"].capabilities.toolcall, false)
+  assert.equal(models["chat-plain"].tool_call, true)
+  assert.equal(models["chat-no-tools-object"].tool_call, false)
+  assert.equal(models["chat-no-tools-object"].capabilities.toolcall, false)
+})
+
+test("cache write price prefers the off-peak value and falls back to the standard value", async (t) => {
+  const catalog = {
+    models: [
+      { code: "write-offpeak", name: "Offpeak", offpeak_cache_write_price_micros_per_mtok: 40_000, cache_write_price_micros_per_mtok: 50_000 },
+      { code: "write-standard", name: "Standard", cache_write_price_micros_per_mtok: 60_000 },
+      { code: "write-none", name: "None" },
+    ],
+  }
+  stubCatalogs(t, new Error("offline"), catalog)
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({})
+  assert.equal(models["write-offpeak"].cost.cache.write, 0.04)
+  assert.equal(models["write-standard"].cost.cache.write, 0.06)
+  assert.equal(Object.hasOwn(models["write-none"].cost.cache, "write"), false)
+})
+
+test("anthropic and responses capabilities declare Magpie also protocols", async (t) => {
+  const catalog = {
+    models: [
+      { code: "multi-array", name: "Multi", capabilities: ["text", "anthropic", "responses"] },
+      { code: "multi-object", name: "Multi object", capabilities: { anthropic: true, responses: true } },
+      { code: "plain", name: "Plain", capabilities: ["text"] },
+    ],
+  }
+  stubCatalogs(t, new Error("offline"), catalog)
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({})
+  assert.deepEqual(models["multi-array"].also, ["@ai-sdk/anthropic", "@ai-sdk/openai"])
+  assert.deepEqual(models["multi-object"].also, ["@ai-sdk/anthropic", "@ai-sdk/openai"])
+  assert.equal(models.plain.also, undefined)
+})
+
+test("account descriptors do not overwrite public catalog values with null or empty strings", async (t) => {
+  stubCatalogs(t, {
+    data: [{
+      id: MODEL,
+      name: "",
+      context_length: null,
+      max_completion_tokens: null,
+      architecture: { input_modalities: null },
+      offpeak_input_price_micros_per_mtok: null,
+      offpeak_cached_input_price_micros_per_mtok: "",
+    }],
+  })
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({}, { auth: { key: KEY } })
+  assert.equal(models[MODEL].name, "DeepSeek V4 Pro 0813")
+  assert.equal(models[MODEL].limit.context, 1_000_000)
+  assert.equal(models[MODEL].limit.output, 131_072)
+  assert.equal(models[MODEL].cost.input, 0.66)
+  assert.equal(models[MODEL].cost.cache.read, 0.022)
+  assert.equal(models[MODEL].capabilities.reasoning, true)
+})
+
+test("provider.models uses only the auth argument and never a previously authorized key", async (t) => {
+  const calls = stubCatalogs(t)
+  const plugin = await OpenKodoAuthPlugin()
+  // authorize() validates against the usage endpoint before returning success.
+  const catalogFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => String(url).includes("/api/plugin/usage")
+    ? { ok: true, status: 200, json: async () => ({ plan: "Pro" }) }
+    : catalogFetch(url, init)
+  const signedIn = await plugin.auth.methods[0].authorize({ apiKey: KEY })
+  globalThis.fetch = catalogFetch
+  assert.equal(signedIn.type, "success")
+  calls.length = 0
+  const models = await plugin.provider.models({})
+  assert.deepEqual(calls.map(call => call.url), [PUBLIC])
+  assert.equal(models[MODEL].variants, undefined)
+})
+
 test("both catalog failures preserve the provider's previous model list", async (t) => {
   stubCatalogs(t, 500, 500)
   const previous = { [MODEL]: { name: "Previously loaded", variants: { high: { reasoningEffort: "high" } } } }
   const plugin = await OpenKodoAuthPlugin()
-  assert.equal(await plugin.provider.models({ models: previous }, { auth: { key: KEY } }), previous)
+  const models = await plugin.provider.models({ models: previous }, { auth: { key: KEY } })
+  assert.equal(models, previous)
+  assert.equal(models[Symbol.for("magpie.fellBack")], undefined)
+})
+
+test("both catalog failures return marked offline fallback models", async (t) => {
+  stubCatalogs(t, 500, 500)
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(models[Symbol.for("magpie.fellBack")], true)
+  assert.ok(models["deepseek-v4.1-flash-1017"])
+  assert.equal(models["deepseek-v4.1-flash-1017"].capabilities.toolcall, true)
+  assert.equal(models["deepseek-v4.1-flash-1017"].capabilities.attachment, true)
 })
 
 test("model descriptors support code IDs, alternate efforts, and models without efforts", async (t) => {

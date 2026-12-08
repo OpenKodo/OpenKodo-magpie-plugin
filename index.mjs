@@ -32,37 +32,109 @@ const FALLBACK = {
   "MiniMax-M4": { name: "MiniMax M4", context: 1_000_000, output: 131_072, input: 0.8, outputPrice: 3.1, cache: 0.05, efforts: ["low", "medium", "high", "max"], vision: true },
 }
 
-const effortsOf = (m) => {
-  const list = m?.reasoning?.efforts ?? m?.reasoning_efforts
-  return Array.isArray(list) ? list.map(String).filter(Boolean) : []
-}
-
 // Magpie turns each variant into an OpenCode reasoning level. "none" is a
 // real level for the DeepSeek models, so it stays in the list: selecting it
 // is the off switch.
 const variantsOf = (efforts) =>
   Object.fromEntries(efforts.map((effort) => [effort, { reasoningEffort: effort }]))
 
-const modalitiesOf = (m) => {
-  const input = m?.architecture?.input_modalities
-  return Array.isArray(input) && input.length ? input.map(String) : ["text"]
+const hasCapability = (m, name) => {
+  const caps = m?.capabilities
+  if (Array.isArray(caps)) return caps.map(String).includes(name)
+  if (caps && typeof caps === "object") return caps[name] === true
+  return false
 }
 
-const modelRecord = ({ name, context, output, input, outputPrice, cache, efforts, inputModalities, reasoning }) => {
+const toolCallOf = (m) => {
+  const caps = m?.capabilities
+  if (Array.isArray(caps)) {
+    const list = caps.map(String)
+    if (list.some((c) => c === "tools" || c === "tool_call" || c === "toolcall" || c === "function_calling" || c === "function-calling")) return true
+    // A declared capability list without any tool entry means no tool support;
+    // a missing list keeps the historical default below.
+    if (list.length) return false
+  }
+  if (caps && typeof caps === "object") {
+    if (caps.toolcall === false || caps.tool_call === false || caps.tools === false) return false
+    if (caps.toolcall === true || caps.tool_call === true || caps.tools === true) return true
+  }
+  if (m?.tool_call === false || m?.toolcall === false || m?.supports_tools === false) return false
+  if (m?.tool_call === true || m?.toolcall === true || m?.supports_tools === true) return true
+  return true
+}
+
+const protocolsOf = (m) => {
+  const also = []
+  if (hasCapability(m, "anthropic")) also.push("@ai-sdk/anthropic")
+  if (hasCapability(m, "responses")) also.push("@ai-sdk/openai")
+  return also
+}
+
+const modalitiesOf = (m) => {
+  const declared = m?.architecture?.input_modalities
+  const input = (Array.isArray(declared) && declared.length ? declared.map(String) : []).filter(Boolean)
+  // Public catalog models declare vision through capabilities instead of
+  // architecture.input_modalities; both spellings mean image input.
+  if ((hasCapability(m, "vision") || hasCapability(m, "image")) && !input.includes("image")) input.push("image")
+  // A vision/image declaration adds image input to a chat model's text input;
+  // it never replaces it.
+  if (input.includes("image") && !input.includes("text")) input.unshift("text")
+  return input.length ? input : ["text"]
+}
+
+const isUsableModel = (m) => {
+  const kind = typeof m?.kind === "string" ? m.kind.trim() : ""
+  if (kind && kind !== "chat") return false
+  if (m?.is_active === false) return false
+  if (m?.coming_soon === true) return false
+  return true
+}
+
+// Descriptor fields win over the public catalog, except null/undefined/blank
+// values, which must never erase a valid catalog value.
+const mergeModel = (catalogModel, descriptor) => {
+  const out = { ...(catalogModel ?? {}) }
+  for (const [key, value] of Object.entries(descriptor ?? {})) {
+    if (value === null || value === undefined) continue
+    if (typeof value === "string" && !value.trim()) continue
+    out[key] = value
+  }
+  return out
+}
+
+const modelRecord = ({ name, context, output, input, outputPrice, cache, cacheWrite, efforts, inputModalities, reasoning, toolCall, also }) => {
   const levels = efforts ?? []
   const thinks = reasoning ?? levels.length > 0
   const ctx = context || 1_000_000
+  const modalities = inputModalities.length ? inputModalities : ["text"]
+  const attachment = modalities.includes("image")
+  const toolcall = toolCall ?? true
   return {
     name,
+    context: ctx,
+    output: output || 131_072,
     limit: { context: ctx, input: ctx, output: output || 131_072 },
-    cost: { input, output: outputPrice, cache: { read: cache } },
-    tool_call: true,
-    attachment: inputModalities.includes("image"),
-    modalities: { input: inputModalities.length ? inputModalities : ["text"], output: ["text"] },
+    cost: {
+      input,
+      output: outputPrice,
+      cache: { read: cache, ...(cacheWrite === undefined || cacheWrite === null ? {} : { write: cacheWrite }) },
+    },
+    // Config readers use the top-level flags. Model hooks use capabilities.
+    reasoning: thinks,
+    tool_call: toolcall,
+    attachment,
+    capabilities: {
+      reasoning: thinks,
+      toolcall,
+      attachment,
+      input: Object.fromEntries(["text", "image", "audio", "video", "pdf"].map((k) => [k, modalities.includes(k)])),
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+    },
+    modalities: { input: modalities, output: ["text"] },
     // OpenCode reads `reasoning`/`variants`; magpie's internalOf folds them
     // into capabilities.reasoning. Both hosts then see the same levels.
-    ...(thinks ? { reasoning: true } : {}),
     ...(levels.length ? { variants: variantsOf(levels) } : {}),
+    ...(also?.length ? { also } : {}),
   }
 }
 
@@ -126,54 +198,42 @@ async function fetchModels(key, signal) {
   const out = {}
   for (const descriptor of models) {
     const id = descriptor.code || descriptor.id
-    const m = { ...byID.get(id), ...descriptor }
+    const m = mergeModel(byID.get(id), descriptor)
+    if (!isUsableModel(m)) continue
     const declared = m.reasoning?.efforts ?? m.reasoning_efforts
     const efforts = Array.isArray(declared) ? [...new Set(declared.filter(e => typeof e === "string" && e.trim()))] : []
     const reasoning = efforts.length > 0 || m.reasoning === true || m.reasoning?.supported === true
-      || m.capabilities?.reasoning === true || (Array.isArray(m.capabilities) && m.capabilities.includes("reasoning"))
+      || hasCapability(m, "reasoning")
     // `limit` is the shape OpenCode/Magpie read. Keep context/output at the
     // top level too: older OpenCode hosts read those.
     const context = m.context_length ?? m.limit?.context ?? m.context_window ?? 1_000_000
     const output = m.max_completion_tokens ?? m.max_output_tokens ?? m.limit?.output ?? m.max_output ?? 131_072
     const inputModalities = modalitiesOf(m)
-    out[id] = {
+    const cacheWriteMicros = m.offpeak_cache_write_price_micros_per_mtok ?? m.cache_write_price_micros_per_mtok
+    out[id] = modelRecord({
       name: m.name || id,
       context,
       output,
-      limit: { context, input: context, output },
-      // Config readers use the top-level flag. Model hooks use capabilities.
+      // Show the standard (off-peak) list rate for most of the day, not the
+      // peak rate.
+      input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
+      outputPrice: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
+      cache: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000,
+      ...(cacheWriteMicros === undefined || cacheWriteMicros === null || cacheWriteMicros === ""
+        ? {}
+        : { cacheWrite: Number(cacheWriteMicros) / 1_000_000 }),
+      efforts,
+      inputModalities,
       reasoning,
-      capabilities: {
-        reasoning,
-        toolcall: true,
-        attachment: inputModalities.includes("image"),
-        input: Object.fromEntries(["text", "image", "audio", "video", "pdf"].map((k) => [k, inputModalities.includes(k)])),
-        output: { text: true, image: false, audio: false, video: false, pdf: false },
-      },
-      modalities: { input: inputModalities, output: ["text"] },
-      tool_call: true,
-      attachment: inputModalities.includes("image"),
-      ...(efforts.length ? { variants: variantsOf(efforts) } : {}),
-      cost: {
-        // Show the standard (off-peak) list rate for most of the day, not the
-        // peak rate.
-        input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
-        output: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
-        cache: { read: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000 },
-      },
-    }
+      toolCall: toolCallOf(m),
+      also: protocolsOf(m),
+    })
   }
 
   return Object.keys(out).length ? out : fallbackModels()
 }
 
 export const OpenKodoAuthPlugin = async () => {
-  // The last key the host validated. provider.models() has no credential
-  // argument, so this is what lets it read the authenticated descriptor (the
-  // only source that carries reasoning.efforts) instead of the public
-  // catalog. Per plugin instance, so tests and hosts never share a key.
-  let sessionKey = ""
-
   return {
   config: async (cfg) => {
     cfg.provider ??= {}
@@ -189,9 +249,14 @@ export const OpenKodoAuthPlugin = async () => {
     id: ID,
     async models(provider, { auth, signal } = {}) {
       try {
-        return await fetchModels(keyOf(auth) || sessionKey, signal)
+        // Strictly the credential handed to this call: a shared closure key
+        // would let one account's listing ride on another account's sign-in.
+        return await fetchModels(keyOf(auth), signal)
       } catch {
-        return provider?.models && Object.keys(provider.models).length ? provider.models : fallbackModels()
+        if (provider?.models && Object.keys(provider.models).length) return provider.models
+        const fallback = fallbackModels()
+        fallback[Symbol.for("magpie.fellBack")] = true
+        return fallback
       }
     },
   },
@@ -222,7 +287,6 @@ export const OpenKodoAuthPlugin = async () => {
           try {
             const usage = await fetchUsage(key, opts?.signal)
             if (!usage || typeof usage !== "object") throw new Error("OpenKodo usage response was not valid")
-            sessionKey = key
             return {
               type: "success",
               key,
@@ -239,7 +303,6 @@ export const OpenKodoAuthPlugin = async () => {
       const auth = await getAuth()
       const key = keyOf(auth)
       if (!key) return {}
-      sessionKey = key
       return { baseURL: BASE, apiKey: key }
     },
 
