@@ -193,7 +193,7 @@ const wireCredentials = async (ctx, getKey) => {
   if (typeof ctx?.aisdk?.sdk === "function") {
     try {
       await ctx.aisdk.sdk(async (event) => {
-        if (event?.package !== PACKAGE && event?.model?.providerID !== ID) return
+        if (event?.model?.providerID !== ID) return
         const key = await getKey()
         event.options ??= {}
         event.options.baseURL = BASE
@@ -210,11 +210,6 @@ export async function setup(ctx) {
   const plugin = await (v1.OpenKodoAuthPlugin ?? v1.default)()
   const provider = plugin?.provider ?? {}
   const key = await storedKey(ctx)
-  if (key) {
-    try {
-      await plugin?.auth?.loader?.(async () => ({ key }))
-    } catch {}
-  }
   const loaderURL = await loaderBaseURL(plugin, key)
   const baseURL = loaderURL || BASE
   const live = await liveModels(plugin, provider, key)

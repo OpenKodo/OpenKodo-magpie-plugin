@@ -158,6 +158,13 @@ test("2.x setup honours the aisdk hook only for this provider", async (t) => {
   const foreign = { package: "@ai-sdk/anthropic", model: { providerID: "anthropic" }, options: {} }
   await captured.sdkCallback(foreign)
   assert.deepEqual(foreign.options, {})
+  const otherOpenAICompat = {
+    package: "@ai-sdk/openai-compatible",
+    model: { providerID: "deepseek" },
+    options: { baseURL: "https://api.deepseek.com/v1", apiKey: "sk-other" },
+  }
+  await captured.sdkCallback(otherOpenAICompat)
+  assert.deepEqual(otherOpenAICompat.options, { baseURL: "https://api.deepseek.com/v1", apiKey: "sk-other" })
 })
 
 test("legacy minimal host still publishes without mixing FALLBACK over live models", async (t) => {
