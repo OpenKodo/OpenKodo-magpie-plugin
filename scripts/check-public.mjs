@@ -129,6 +129,7 @@ for (const file of files) {
     if (allowLine(line)) continue
     for (const check of checks) {
       if (check.allowFile?.(file) && check.allowLine?.(line)) continue
+      check.re.lastIndex = 0
       let match
       while ((match = check.re.exec(line)) !== null) {
         if (check.allowFile?.(file) && check.allowLine?.(line, match[0])) continue

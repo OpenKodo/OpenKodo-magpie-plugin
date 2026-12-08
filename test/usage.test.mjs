@@ -240,7 +240,7 @@ test("sign-in accepts a key OpenKodo validates", async () => {
 
 test("the provider advertises its icon where the host reads it", async () => {
   const p = await plugin()
-  assert.equal(p.auth.icon, "https://openkodo.dev/favicon.svg")
+  assert.equal(p.auth.icon, "https://openkodo.dev/openkodo-logo.svg")
   assert.equal(p.auth.provider, "openkodo")
 })
 
@@ -276,12 +276,7 @@ test("models merge the authenticated efforts with the public prices", async () =
   })
 
   const p = await plugin()
-  // Sign-in is what gives provider.models() the key it needs for /v1/models.
-  // The usage probe reuses the same routed stub: /api/plugin/usage only
-  // needs a valid JSON object, so the account then reads the model routes.
-  await p.auth.methods[0].authorize({ apiKey: KEY })
-
-  const models = await p.provider.models({})
+  const models = await p.provider.models({}, { auth: { key: KEY } })
   const model = models["example-model"]
   assert.deepEqual(model.cost, {
     input: 0.15,

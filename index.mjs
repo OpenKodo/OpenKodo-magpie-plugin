@@ -160,9 +160,12 @@ const keyOf = (auth) => String(auth?.key ?? auth?.access ?? "").trim()
 
 async function fetchUsage(key, signal) {
   const timeout = AbortSignal.timeout(15_000)
+  const combined = signal
+    ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal)
+    : timeout
   const res = await fetch(USAGE, {
     headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    signal: combined,
   })
   const body = await res.json().catch(() => ({}))
   if (!res.ok) {
