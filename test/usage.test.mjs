@@ -1,9 +1,15 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { afterEach } from "node:test"
 
 import { OpenKodoAuthPlugin } from "../index.mjs"
 
 const KEY = "ok_live_test"
+
+const originalFetch = globalThis.fetch
+
+afterEach(() => {
+  globalThis.fetch = originalFetch
+})
 
 // stubFetch replaces global fetch for one test and records what was requested.
 function stubFetch(payload, status = 200) {
@@ -74,25 +80,34 @@ test("windows are shares of the plan with fixed-block reset times", async () => 
   )
 
   const [five, seven, plan] = usage.windows
-  assert.equal(five.display, "16.8% used")
+  assert.equal(usage.signIn, "renewed")
+  // Pure percentage windows carry no amount/limit/unit/display: Magpie
+  // renders and localizes them from `used` alone.
+  for (const w of [five, seven, plan]) {
+    assert.equal(w.amount, undefined, `${w.name} carries amount`)
+    assert.equal(w.limit, undefined, `${w.name} carries limit`)
+    assert.equal(w.unit, undefined, `${w.name} carries unit`)
+    assert.equal(w.display, undefined, `${w.name} carries display`)
+  }
   assert.equal(five.used, 16.8)
-  assert.equal(five.limit, 100)
-  assert.equal(five.unit, "%")
   // Magpie's span is seconds, not milliseconds.
   assert.equal(five.span, 5 * 60 * 60)
   assert.equal(five.resetsAt, "2026-11-18T20:00:00.000Z")
 
-  assert.equal(seven.display, "37.8% used")
+  assert.equal(seven.used, 37.8)
   assert.equal(seven.span, 7 * 24 * 60 * 60)
   assert.equal(seven.resetsAt, "2026-11-21T09:30:00.000Z")
 
-  assert.equal(plan.display, "26.6% used")
+  assert.equal(plan.used, 26.6)
+  assert.equal(plan.span, 30 * 24 * 3600)
   assert.equal(plan.resetsAt, "2026-12-18T00:00:00.000Z")
 
   const requests = usage.windows.find((w) => w.name.startsWith("Requests"))
   assert.equal(requests.amount, 120)
   assert.equal(requests.limit, 60_000)
   assert.equal(requests.unit, "requests")
+  assert.equal(requests.aside, true)
+  assert.equal(requests.display, "120 / 60,000")
 })
 
 test("no window shows credits, dollars or a per-request estimate", async () => {
@@ -112,12 +127,16 @@ test("no window shows credits, dollars or a per-request estimate", async () => {
   const p = await plugin()
   const usage = await p.auth.usage(authed)
   for (const w of usage.windows) {
-    assert.ok(!/credit|\$/i.test(w.display), `${w.name} shows money: ${w.display}`)
     assert.equal(w.note, undefined, `${w.name} carries a note`)
+    if (w.name.startsWith("Requests")) {
+      assert.ok(!/credit|\$/i.test(w.display), `${w.name} shows money: ${w.display}`)
+    } else {
+      assert.equal(w.display, undefined, `${w.name} carries display`)
+    }
   }
   // Older servers without the *_pct fields: computed from the micros.
-  assert.equal(usage.windows.find((w) => w.name === "5 hours").display, "50% used")
-  assert.equal(usage.windows.find((w) => w.name === "Plan").display, "12.5% used")
+  assert.equal(usage.windows.find((w) => w.name === "5 hours").used, 50)
+  assert.equal(usage.windows.find((w) => w.name === "Plan").used, 12.5)
 })
 
 test("percentages are truncated, never rounded", async () => {
@@ -139,10 +158,10 @@ test("percentages are truncated, never rounded", async () => {
   })
   const p = await plugin()
   const usage = await p.auth.usage(authed)
-  const by = Object.fromEntries(usage.windows.map((w) => [w.name, w.display]))
-  assert.equal(by["Plan"], "0.05% used")
-  assert.equal(by["5 hours"], "99.9% used")
-  assert.equal(by["7 days"], "0.5% used")
+  const by = Object.fromEntries(usage.windows.map((w) => [w.name, w.used]))
+  assert.equal(by["Plan"], 0.05)
+  assert.equal(by["5 hours"], 99.96)
+  assert.equal(by["7 days"], 0.5)
 })
 
 test("an account without a plan does not show a share of nothing", async () => {
@@ -161,10 +180,9 @@ test("an account without a plan does not show a share of nothing", async () => {
   })
   const p = await plugin()
   const usage = await p.auth.usage(authed)
-  const plan = usage.windows.find((w) => w.name === "Plan")
-  assert.match(plan.display, /^No plan/)
-  assert.equal(plan.used, undefined)
+  assert.equal(usage.windows.find((w) => w.name === "Plan"), undefined)
   assert.equal(usage.windows.some((w) => w.name === "5 hours"), false)
+  assert.deepEqual(usage.windows.map((w) => w.name), ["Requests / 5h"])
 })
 
 test("an old server's block start still gives the block end", async () => {
@@ -227,7 +245,7 @@ test("the provider advertises its icon where the host reads it", async () => {
 })
 
 test("models merge the authenticated efforts with the public prices", async () => {
-  const calls = stubRoutes({
+  stubRoutes({
     "/v1/models": [200, {
       object: "list",
       data: [
@@ -254,43 +272,14 @@ test("models merge the authenticated efforts with the public prices", async () =
         },
       ],
     }],
+    "/api/plugin/usage": [200, { plan: "Go", email: "go@example.com" }],
   })
 
   const p = await plugin()
   // Sign-in is what gives provider.models() the key it needs for /v1/models.
-  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ plan: "Go" }) })
+  // The usage probe reuses the same routed stub: /api/plugin/usage only
+  // needs a valid JSON object, so the account then reads the model routes.
   await p.auth.methods[0].authorize({ apiKey: KEY })
-  globalThis.fetch = async (url, init) => {
-    const href = String(url)
-    calls.push({ url: href, init })
-    const routes = {
-      "/v1/models": [200, {
-        data: [
-          {
-            id: "example-model",
-            name: "Example Model",
-            context_length: 1_000_000,
-            max_completion_tokens: 65_536,
-            reasoning: { supported: true, efforts: ["none", "low", "high", "max"] },
-            architecture: { input_modalities: ["text", "image"] },
-          },
-        ],
-      }],
-      "/api/public/models": [200, {
-        models: [
-          {
-            code: "example-model",
-            offpeak_input_price_micros_per_mtok: 150_000,
-            offpeak_output_price_micros_per_mtok: 600_000,
-            offpeak_cached_input_price_micros_per_mtok: 3_000,
-          },
-        ],
-      }],
-    }
-    const match = Object.entries(routes).find(([part]) => href.includes(part))
-    const [status, payload] = match ? match[1] : [404, {}]
-    return { ok: status >= 200 && status < 300, status, json: async () => payload }
-  }
 
   const models = await p.provider.models({})
   const model = models["example-model"]
@@ -332,3 +321,116 @@ test("the loader hands the host the base URL and key", async () => {
   assert.deepEqual(out, { baseURL: "https://api.openkodo.dev/v1", apiKey: KEY })
   assert.deepEqual(await p.auth.loader(async () => ({})), {})
 })
+test("percentage-only payloads still create every window", async () => {
+  stubFetch({
+    email: "go@example.com",
+    plan: "Go",
+    window_5h_used_pct: 0,
+    window_7d_used_pct: 12.34,
+    plan_used_pct: 45.678,
+    resets_5h_at: "2026-11-18T20:00:00Z",
+    resets_7d_at: "2026-11-21T09:30:00Z",
+    period_end: "2026-12-18T00:00:00Z",
+  })
+  const p = await plugin()
+  const usage = await p.auth.usage(authed)
+  assert.equal(usage.signIn, "renewed")
+  assert.deepEqual(usage.windows.map((w) => w.name), ["5 hours", "7 days", "Plan"])
+  const by = Object.fromEntries(usage.windows.map((w) => [w.name, w]))
+  assert.equal(by["5 hours"].used, 0)
+  assert.equal(by["7 days"].used, 12.34)
+  assert.equal(by["Plan"].used, 45.67)
+  assert.equal(by["Plan"].span, 30 * 24 * 3600)
+  for (const w of usage.windows) {
+    assert.equal(w.amount, undefined, `${w.name} carries amount`)
+    assert.equal(w.limit, undefined, `${w.name} carries limit`)
+    assert.equal(w.unit, undefined, `${w.name} carries unit`)
+    assert.equal(w.display, undefined, `${w.name} carries display`)
+  }
+})
+
+test("invalid, zero and second-precision timestamps never break the card", async () => {
+  stubFetch({
+    email: "go@example.com",
+    plan: "Go",
+    window_5h_used_pct: 10,
+    window_7d_used_pct: 20,
+    plan_used_pct: 30,
+    resets_5h_at: "not-a-date",
+    resets_7d_at: "0001-01-01T00:00:00Z",
+    period_end: "0001-01-01T00:00:00Z",
+  })
+  const p = await plugin()
+  const usage = await p.auth.usage(authed)
+  assert.equal(usage.signIn, "renewed")
+  assert.deepEqual(usage.windows.map((w) => w.name), ["5 hours", "7 days", "Plan"])
+  for (const w of usage.windows) {
+    assert.equal(w.resetsAt, undefined, `${w.name} carries resetsAt`)
+  }
+
+  stubFetch({
+    email: "go@example.com",
+    plan: "Go",
+    window_5h_used_pct: 10,
+    window_7d_used_pct: 20,
+    plan_used_pct: 30,
+    resets_5h_at: 1763524800,
+    resets_7d_at: "1763524800",
+    period_end: "2026-12-18T00:00:00Z",
+  })
+  const usageSeconds = await p.auth.usage(authed)
+  const by = Object.fromEntries(usageSeconds.windows.map((w) => [w.name, w]))
+  assert.equal(by["5 hours"].resetsAt, "2025-11-19T04:00:00.000Z")
+  assert.equal(by["7 days"].resetsAt, "2025-11-19T04:00:00.000Z")
+  assert.equal(by["Plan"].resetsAt, "2026-12-18T00:00:00.000Z")
+})
+
+test("legacy block starts in seconds still derive the block end", async () => {
+  stubFetch({
+    email: "go@example.com",
+    plan: "Go",
+    credits_per_5h_micros: 25_000_000,
+    cost_5h_micros: 0,
+    credits_per_week_micros: 50_000_000,
+    cost_7d_micros: 0,
+    oldest_5h: 1763424000,
+    oldest_7d: "1763424000",
+  })
+  const p = await plugin()
+  const usage = await p.auth.usage(authed)
+  const by = Object.fromEntries(usage.windows.map((w) => [w.name, w]))
+  assert.equal(by["5 hours"].resetsAt, "2025-11-18T05:00:00.000Z")
+  assert.equal(by["7 days"].resetsAt, "2025-11-25T00:00:00.000Z")
+})
+
+test("usage forwards the caller AbortSignal", async () => {
+  const controller = new AbortController()
+  const calls = stubFetch({ plan: "Go", email: "go@example.com" })
+  const p = await plugin()
+  const usage = await p.auth.usage(authed, {}, { signal: controller.signal })
+  assert.equal(usage.signIn, "renewed")
+  assert.ok(calls[0].init.signal, "usage fetch carries no signal")
+  assert.notEqual(calls[0].init.signal, controller.signal)
+})
+
+test("authorize forwards the caller AbortSignal", async () => {
+  const controller = new AbortController()
+  const calls = stubFetch({ plan: "Pro", email: "pro@example.com" })
+  const p = await plugin()
+  const result = await p.auth.methods[0].authorize({ apiKey: KEY }, { signal: controller.signal })
+  assert.equal(result.type, "success")
+  assert.ok(calls[0].init.signal, "authorize fetch carries no signal")
+  assert.notEqual(calls[0].init.signal, controller.signal)
+})
+
+test("sign-in accepts a valid account with no plan", async () => {
+  for (const plan of ["", null]) {
+    stubFetch({ plan, email: "new@example.com" })
+    const p = await plugin()
+    const result = await p.auth.methods[0].authorize({ apiKey: KEY })
+    assert.equal(result.type, "success")
+    assert.equal(result.metadata.plan, plan)
+    assert.equal(result.metadata.email, "new@example.com")
+  }
+})
+

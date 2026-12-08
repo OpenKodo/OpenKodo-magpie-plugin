@@ -85,9 +85,11 @@ const fallbackModels = () =>
 
 const keyOf = (auth) => String(auth?.key ?? auth?.access ?? "").trim()
 
-async function fetchUsage(key) {
+async function fetchUsage(key, signal) {
+  const timeout = AbortSignal.timeout(15_000)
   const res = await fetch(USAGE, {
     headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   })
   const body = await res.json().catch(() => ({}))
   if (!res.ok) {
@@ -214,12 +216,12 @@ export const OpenKodoAuthPlugin = async () => {
             validate: (v) => (String(v ?? "").trim().startsWith("ok_live_") ? undefined : "Enter an OpenKodo API key"),
           },
         ],
-        async authorize(inputs) {
+        async authorize(inputs, opts) {
           const key = String(inputs?.apiKey ?? "").trim()
           if (!key.startsWith("ok_live_")) return { type: "failed", error: "Enter an OpenKodo API key" }
           try {
-            const usage = await fetchUsage(key)
-            if (!usage?.plan) throw new Error("OpenKodo usage response was not valid")
+            const usage = await fetchUsage(key, opts?.signal)
+            if (!usage || typeof usage !== "object") throw new Error("OpenKodo usage response was not valid")
             sessionKey = key
             return {
               type: "success",
@@ -241,26 +243,32 @@ export const OpenKodoAuthPlugin = async () => {
       return { baseURL: BASE, apiKey: key }
     },
 
-    async usage(getAuth) {
+    async usage(getAuth, _provider, opts) {
       const auth = await getAuth()
       const key = keyOf(auth)
       if (!key) return { error: "not signed in", signIn: "expired" }
       try {
-        const d = await fetchUsage(key)
+        const d = await fetchUsage(key, opts?.signal)
         // A plan is not a dollar balance for any mix of models: each model's
         // monthly limit is the whole plan spent on that model. So every window
         // is shown as a share used, never as credits or dollars.
+        const timeMs = (t) => {
+          if (t === null || t === undefined || t === "") return undefined
+          let ms
+          if (typeof t === "number" || /^\d+$/.test(String(t).trim())) {
+            const n = Number(t)
+            if (!Number.isFinite(n) || n <= 0) return undefined
+            ms = n < 1e12 ? n * 1e3 : n
+          } else {
+            ms = new Date(t).getTime()
+          }
+          if (!Number.isFinite(ms)) return undefined
+          const date = new Date(ms)
+          return Number.isNaN(date.getTime()) || date.getUTCFullYear() <= 1 ? undefined : ms
+        }
         const truncPct = (v) => {
           const x = Math.max(0, Math.min(100, Number(v) || 0))
           return Math.floor(x * 100 + 1e-9) / 100
-        }
-        // Truncated, never rounded: 0.05% stays 0.05%, 99.96% never reads 100%.
-        const showPct = (x) => {
-          if (x <= 0) return "0"
-          if (x >= 100) return "100"
-          if (x < 0.01) return "<0.01"
-          const dp = x < 10 ? 2 : 1
-          return (Math.floor(x * 10 ** dp + 1e-9) / 10 ** dp).toFixed(dp).replace(/\.?0+$/, "")
         }
         const pctOf = (field, used, limit) => {
           if (d[field] !== undefined && d[field] !== null) return truncPct(d[field])
@@ -268,54 +276,54 @@ export const OpenKodoAuthPlugin = async () => {
           const l = Number(limit || 0)
           return l > 0 ? truncPct((100 * u) / l) : 0
         }
-        const iso = (t) => (t ? new Date(t).toISOString() : undefined)
+        const iso = (t) => {
+          const ms = timeMs(t)
+          return ms === undefined ? undefined : new Date(ms).toISOString()
+        }
         // Older servers sent only the block start (oldest_*); the block ends
         // one window later.
-        const blockEnd = (resets, start, span) =>
-          iso(resets) ?? (start ? new Date(new Date(start).getTime() + span).toISOString() : undefined)
+        const blockEnd = (resets, start, span) => {
+          const resetMs = timeMs(resets)
+          if (resetMs !== undefined) return { resetsAt: new Date(resetMs).toISOString(), span: Math.round(span / 1e3) }
+          const startMs = timeMs(start)
+          if (startMs !== undefined) return { resetsAt: new Date(startMs + span).toISOString(), span: Math.round(span / 1e3) }
+          return { span: Math.round(span / 1e3) }
+        }
 
         const periodEnd = iso(d.period_end)
-        const has5h = Number(d.credits_per_5h_micros || 0) > 0
-        const has7d = Number(d.credits_per_week_micros || 0) > 0
-        const hasPlan = Number(d.credits_included_micros || 0) > 0
+        const hasPct = (field) => d[field] !== null && d[field] !== undefined && Number.isFinite(Number(d[field]))
+        const has5h = hasPct("window_5h_used_pct") || Number(d.credits_per_5h_micros || 0) > 0
+        const has7d = hasPct("window_7d_used_pct") || Number(d.credits_per_week_micros || 0) > 0
+        const hasPlan = hasPct("plan_used_pct") || Number(d.credits_included_micros || 0) > 0
 
         // Magpie's UsageWindow contract: `used` is a 0–100 percentage and
         // `span` is in seconds. Amount and limit are the same percentage.
         const shareWindow = (name, used, extra = {}) => ({
           name,
           used,
-          amount: used,
-          limit: 100,
-          unit: "%",
-          display: `${showPct(used)}% used`,
           ...extra,
         })
         const reset5h = blockEnd(d.resets_5h_at, d.oldest_5h, FIVE_HOURS)
         const reset7d = blockEnd(d.resets_7d_at, d.oldest_7d, SEVEN_DAYS)
         const window5h = has5h
           ? shareWindow("5 hours", pctOf("window_5h_used_pct", d.cost_5h_micros, d.credits_per_5h_micros), {
-              span: FIVE_HOURS / 1000,
-              ...(reset5h ? { resetsAt: reset5h } : {}),
+              ...reset5h,
             })
           : null
         const window7d = has7d
           ? shareWindow("7 days", pctOf("window_7d_used_pct", d.cost_7d_micros, d.credits_per_week_micros), {
-              span: SEVEN_DAYS / 1000,
-              ...(reset7d ? { resetsAt: reset7d } : {}),
+              ...reset7d,
             })
           : null
         const remainingMicros = Number(d.credits_remaining_micros || 0)
         const includedMicros = Number(d.credits_included_micros || 0)
+        const spanMonth = 30 * 24 * 3600
         const monthWindow = hasPlan
           ? shareWindow("Plan", pctOf("plan_used_pct", includedMicros - remainingMicros, includedMicros), {
+              span: spanMonth,
               ...(periodEnd ? { resetsAt: periodEnd } : {}),
             })
-          : {
-              // No plan: there is no share to show. Point to the plans
-              // instead of inventing a percentage of nothing.
-              name: "Plan",
-              display: "No plan · openkodo.dev/pricing",
-            }
+          : null
         const requestUsed = Number(d.model_window?.used ?? d.requests_5h ?? 0)
         const requestLimit = Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0)
         // The request guardrail is a count, not money, so it keeps its numbers.
@@ -326,18 +334,20 @@ export const OpenKodoAuthPlugin = async () => {
               amount: requestUsed,
               limit: requestLimit,
               unit: "requests",
+              aside: true,
               span: FIVE_HOURS / 1000,
-              display: `${requestUsed.toLocaleString()} / ${requestLimit.toLocaleString()}`,
+              display: `${requestUsed.toLocaleString("en-US")} / ${requestLimit.toLocaleString("en-US")}`,
               ...(d.model_window?.model ? { models: [d.model_window.model] } : {}),
             }
           : null
         return {
           plan: d.plan,
           user: d.email,
+          signIn: "renewed",
           windows: [
             ...(window5h ? [window5h] : []),
             ...(window7d ? [window7d] : []),
-            monthWindow,
+            ...(monthWindow ? [monthWindow] : []),
             ...(requestWindow ? [requestWindow] : []),
           ].filter(Boolean),
         }
