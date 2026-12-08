@@ -6,7 +6,8 @@
 
 const ID = "openkodo"
 const BASE = "https://api.openkodo.dev/v1"
-const ICON = "https://openkodo.dev/favicon.svg"
+const ICON = "https://openkodo.dev/openkodo-logo.svg"
+const WEBSITE = "https://openkodo.dev"
 const PUBLIC_MODELS = "https://api.openkodo.dev/api/public/models"
 const USAGE = "https://api.openkodo.dev/api/plugin/usage"
 
@@ -240,6 +241,7 @@ export const OpenKodoAuthPlugin = async () => {
     const p = (cfg.provider[ID] ??= {})
     p.name ??= "OpenKodo"
     p.icon ??= ICON
+    p.website ??= WEBSITE
     p.npm ??= "@ai-sdk/openai-compatible"
     p.api ??= BASE
     p.models = { ...fallbackModels(), ...(p.models ?? {}) }
@@ -266,6 +268,7 @@ export const OpenKodoAuthPlugin = async () => {
     // magpie reads the provider mark from auth.icon, not from config.provider.
     // Declaring it here is what turns the generic provider box into our logo.
     icon: ICON,
+    website: WEBSITE,
 
     methods: [
       {
