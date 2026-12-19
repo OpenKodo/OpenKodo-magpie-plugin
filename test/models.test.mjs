@@ -5,8 +5,9 @@ import { OpenKodoAuthPlugin } from "../v1.mjs"
 import { setup } from "../v2.mjs"
 
 const KEY = "ok_live_test"
-const PRIVATE = "https://api.openkodo.dev/v1/models"
-const PUBLIC = "https://api.openkodo.dev/api/public/models"
+const BASE = "https://api.openkodo.ai/v1"
+const PRIVATE = `${BASE}/models`
+const PUBLIC = "https://api.openkodo.ai/api/public/models"
 const MODEL = "deepseek-v4-pro-0813"
 const EFFORTS = ["none", "low", "high", "max"]
 const publicCatalog = {
@@ -25,14 +26,26 @@ const publicCatalog = {
 const privateCatalog = { data: [{ id: MODEL, reasoning: { efforts: EFFORTS } }] }
 
 // Synthetic descriptors exercise both entry points without a paid API call.
-function stubCatalogs(t, privateResult = privateCatalog, publicResult = publicCatalog) {
+// Model existence checks answer 200 unless their id is in missingModels.
+function stubCatalogs(t, privateResult = privateCatalog, publicResult = publicCatalog, missingModels = []) {
   const calls = []
+  const missing = new Set(missingModels)
   const original = globalThis.fetch
   t.after(() => { globalThis.fetch = original })
   globalThis.fetch = async (url, init) => {
-    calls.push({ url: String(url), init })
-    assert.ok(url === PRIVATE || url === PUBLIC)
-    const result = url === PRIVATE ? privateResult : publicResult
+    const href = String(url)
+    calls.push({ url: href, init })
+    if (href.startsWith(`${BASE}/models/`)) {
+      const id = decodeURIComponent(href.slice(`${BASE}/models/`.length))
+      const status = missing.has(id) ? 404 : 200
+      return {
+        ok: status === 200,
+        status,
+        json: async () => ({}),
+      }
+    }
+    assert.ok(href === PRIVATE || href === PUBLIC)
+    const result = href === PRIVATE ? privateResult : publicResult
     if (result instanceof Error) throw result
     const status = typeof result === "number" ? result : 200
     return {
@@ -65,7 +78,8 @@ test("1.x models uses account descriptors and retains public prices and limits",
   assert.deepEqual(models[MODEL].cost, { input: 0.66, output: 1.98, cache: { read: 0.022, write: 0.0275 } })
   assert.equal(calls.find(call => call.url === PRIVATE).init.headers.Authorization, `Bearer ${KEY}`)
   assert.equal(calls.find(call => call.url === PUBLIC).init.headers.Authorization, undefined)
-  assert.ok(calls.every(call => call.init.signal === signal))
+  assert.ok(calls.filter(call => call.url === PRIVATE || call.url === PUBLIC).every(call => call.init.signal === signal))
+  assert.ok(calls.filter(call => call.url.startsWith(`${BASE}/models/`)).every(call => call.init.signal))
 })
 
 test("2.x setup passes its stored credential to the model hook", async (t) => {
@@ -106,7 +120,10 @@ test("signed-out listing maps public reasoning tags without inventing efforts", 
   assert.equal(models[MODEL].reasoning, true)
   assert.equal(models[MODEL].capabilities.reasoning, true)
   assert.equal(models[MODEL].variants, undefined)
-  assert.deepEqual(calls.map(call => call.url), [PUBLIC])
+  assert.deepEqual(
+    calls.filter(call => call.url !== PUBLIC && !call.url.startsWith(`${BASE}/models/`)),
+    [],
+  )
 })
 
 test("authenticated metadata survives a public catalog failure", async (t) => {
@@ -166,6 +183,37 @@ test("non-chat, inactive and coming-soon models are filtered and tool support fo
   assert.equal(models["chat-plain"].tool_call, true)
   assert.equal(models["chat-no-tools-object"].tool_call, false)
   assert.equal(models["chat-no-tools-object"].capabilities.toolcall, false)
+})
+
+test("models the per-model endpoint answers 404 for are dropped from the list", async (t) => {
+  const catalog = {
+    models: [
+      { code: "alive-model", name: "Alive", kind: "chat" },
+      { code: "ghost-model", name: "Ghost", kind: "chat" },
+    ],
+  }
+  const calls = stubCatalogs(t, new Error("offline"), catalog, ["ghost-model"])
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({})
+  assert.deepEqual(Object.keys(models), ["alive-model"])
+  assert.ok(calls.some(call => call.url === `${BASE}/models/ghost-model`))
+})
+
+test("a failing model existence check leaves the model in the list", async (t) => {
+  const catalog = { models: [{ code: "alive-model", name: "Alive", kind: "chat" }] }
+  stubCatalogs(t, new Error("offline"), catalog)
+  globalThis.fetch = async (url) => {
+    const href = String(url)
+    if (href.startsWith(`${BASE}/models/`)) throw new Error("check endpoint offline")
+    return {
+      ok: href === PUBLIC,
+      status: href === PUBLIC ? 200 : 500,
+      json: async () => catalog,
+    }
+  }
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({})
+  assert.deepEqual(Object.keys(models), ["alive-model"])
 })
 
 test("cache write price prefers the off-peak value and falls back to the standard value", async (t) => {
@@ -235,7 +283,10 @@ test("provider.models uses only the auth argument and never a previously authori
   assert.equal(signedIn.type, "success")
   calls.length = 0
   const models = await plugin.provider.models({})
-  assert.deepEqual(calls.map(call => call.url), [PUBLIC])
+  assert.deepEqual(
+    calls.filter(call => !call.url.startsWith(`${BASE}/models/`)).map(call => call.url),
+    [PUBLIC],
+  )
   assert.equal(models[MODEL].variants, undefined)
 })
 

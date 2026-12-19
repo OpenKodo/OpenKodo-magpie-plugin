@@ -76,7 +76,7 @@ const checks = [
   {
     label: "real email address",
     re: /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,
-    allow: (match) => /@(?:example\.com|openkodo\.dev)$/i.test(match),
+    allow: (match) => /@(?:example\.com|openkodo\.ai)$/i.test(match),
   },
 ]
 

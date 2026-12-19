@@ -5,11 +5,11 @@
 // plan, 5-hour and 7-day windows (as % used) to magpie's account card.
 
 const ID = "openkodo"
-const BASE = "https://api.openkodo.dev/v1"
-const ICON = "https://openkodo.dev/openkodo-logo.svg"
-const WEBSITE = "https://openkodo.dev"
-const PUBLIC_MODELS = "https://api.openkodo.dev/api/public/models"
-const USAGE = "https://api.openkodo.dev/api/plugin/usage"
+const BASE = "https://api.openkodo.ai/v1"
+const ICON = "https://openkodo.ai/openkodo-logo.svg"
+const WEBSITE = "https://openkodo.ai"
+const PUBLIC_MODELS = "https://api.openkodo.ai/api/public/models"
+const USAGE = "https://api.openkodo.ai/api/plugin/usage"
 
 // OpenKodo's 5-hour and 7-day windows are fixed blocks counted from the
 // start of the account's plan period. Each comes back to 100% at the end of
@@ -185,6 +185,26 @@ async function fetchModelList(url, headers, signal) {
   return models.filter(m => typeof (m?.code || m?.id) === "string" && (m.code || m.id).trim())
 }
 
+// The catalog can list models the API answers 404 for. Keep only models the
+// per-model endpoint knows; leave a model in when the check itself fails so
+// an outage of this endpoint never empties the picker.
+async function modelExists(id, signal) {
+  const timeout = AbortSignal.timeout(10_000)
+  const combined = signal
+    ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal)
+    : timeout
+  try {
+    const res = await fetch(`${BASE}/models/${encodeURIComponent(id)}`, {
+      headers: { Accept: "application/json" },
+      signal: combined,
+    })
+    if (res.body && typeof res.body.cancel === "function") await res.body.cancel().catch(() => {})
+    return res.status !== 404
+  } catch {
+    return true
+  }
+}
+
 async function fetchModels(key, signal) {
   // The account list supplies efforts and available IDs. The public catalog
   // supplies prices and limits even when /v1/models only gives descriptors.
@@ -234,6 +254,13 @@ async function fetchModels(key, signal) {
     })
   }
 
+  const ids = Object.keys(out)
+  if (ids.length) {
+    const checks = await Promise.all(ids.map(async (id) => [id, await modelExists(id, signal)]))
+    const alive = {}
+    for (const [id, ok] of checks) if (ok) alive[id] = out[id]
+    if (Object.keys(alive).length) return alive
+  }
   return Object.keys(out).length ? out : fallbackModels()
 }
 

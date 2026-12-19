@@ -9,9 +9,9 @@ const v1Plugin = v1Module.default
 const v2 = v2Module.default
 const { setup } = v2Module
 
-const ICON = "https://openkodo.dev/openkodo-logo.svg"
-const BASE = "https://api.openkodo.dev/v1"
-const WEBSITE = "https://openkodo.dev"
+const ICON = "https://openkodo.ai/openkodo-logo.svg"
+const BASE = "https://api.openkodo.ai/v1"
+const WEBSITE = "https://openkodo.ai"
 
 const readPkg = async () => {
   const { readFile } = await import("node:fs/promises")

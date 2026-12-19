@@ -30,10 +30,10 @@ import * as v1 from "./index.mjs"
 
 const ID = "openkodo"
 const NAME = "OpenKodo"
-const BASE = "https://api.openkodo.dev/v1"
-const WEBSITE = "https://openkodo.dev"
+const BASE = "https://api.openkodo.ai/v1"
+const WEBSITE = "https://openkodo.ai"
 const PACKAGE = "@ai-sdk/openai-compatible"
-const ICON = "https://openkodo.dev/openkodo-logo.svg"
+const ICON = "https://openkodo.ai/openkodo-logo.svg"
 
 const readKey = (auth) => String(auth?.key ?? auth?.access ?? "").trim()
 

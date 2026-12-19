@@ -6,7 +6,7 @@
       "en": "OpenKodo: plan, usage windows and models",
       "zh": "OpenKodo：套餐、用量窗口与模型"
     },
-    "icon": "https://openkodo.dev/openkodo-logo.svg"
+    "icon": "https://openkodo.ai/openkodo-logo.svg"
   },
   "version": "0.3.6",
   "description": "OpenKodo Magpie plugin: plan, usage windows and models in Magpie and OpenCode",
@@ -42,7 +42,7 @@
     "provider",
     "auth"
   ],
-  "homepage": "https://openkodo.dev",
+  "homepage": "https://openkodo.ai",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/OpenKodo/OpenKodo-magpie-plugin.git"
