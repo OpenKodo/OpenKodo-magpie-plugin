@@ -103,9 +103,13 @@ test("windows are shares of the plan with fixed-block reset times", async () => 
   assert.equal(plan.resetsAt, "2026-12-18T00:00:00.000Z")
 
   const requests = usage.windows.find((w) => w.name.startsWith("Requests"))
-  assert.equal(requests.amount, 120)
-  assert.equal(requests.limit, 60_000)
-  assert.equal(requests.unit, "requests")
+  // The guardrail's used count travels as display alone: amount/limit would
+  // make Magpie show limit - amount in Left mode, so 120 used of 60,000 would
+  // read as 59,880 / 60,000 beside "99.8% left".
+  assert.equal(requests.amount, undefined)
+  assert.equal(requests.limit, undefined)
+  assert.equal(requests.unit, undefined)
+  assert.equal(requests.used, 0.2)
   assert.equal(requests.aside, true)
   assert.equal(requests.display, "120 / 60,000")
 })
@@ -183,6 +187,31 @@ test("an account without a plan does not show a share of nothing", async () => {
   assert.equal(usage.windows.find((w) => w.name === "Plan"), undefined)
   assert.equal(usage.windows.some((w) => w.name === "5 hours"), false)
   assert.deepEqual(usage.windows.map((w) => w.name), ["Requests / 5h"])
+  // Nothing used yet: no count to show, just the share (so Magpie never makes
+  // an aside window with a "0 / 60" display into a text-only row).
+  assert.equal(usage.windows[0].display, undefined)
+  assert.equal(usage.windows[0].used, 0)
+})
+
+test("the request guardrail's used count is display-only so Left mode cannot flip it", async () => {
+  stubFetch({
+    email: "go@example.com",
+    plan: "Go",
+    requests_5h: 359,
+    requests_limit_5h: 70_000,
+    model_window: { model: "deepseek-v4.1-flash-1214", used: 359, limit: 8_695 },
+  })
+  const p = await plugin()
+  const usage = await p.auth.usage(authed)
+  const requests = usage.windows.find((w) => w.name.startsWith("Requests"))
+  assert.equal(requests.used, 4.12)
+  assert.equal(requests.display, "359 / 8,695")
+  assert.equal(requests.aside, true)
+  // amount/limit would make Magpie's Left mode render limit - amount
+  // (8,336 / 8,695) beside "剩余 95.9%".
+  assert.equal(requests.amount, undefined)
+  assert.equal(requests.limit, undefined)
+  assert.equal(requests.unit, undefined)
 })
 
 test("an old server's block start still gives the block end", async () => {
