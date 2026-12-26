@@ -462,17 +462,22 @@ export const OpenKodoAuthPlugin = async () => {
           : null
         const requestUsed = Number(d.model_window?.used ?? d.requests_5h ?? 0)
         const requestLimit = Number(d.model_window?.limit ?? d.requests_limit_5h ?? 0)
-        // The request guardrail is a count, not money, so it keeps its numbers.
+        // The request guardrail is a count, not money. Magpie flips a
+        // window's amount to its left count in Left mode (limit - amount),
+        // which makes the figure read as used/total beside a remaining
+        // percentage. Send the used count as display alone (no amount, limit
+        // or unit) so it stays used/total in both modes, as OpenKodo's
+        // console and CLI show it; `used` still drives the percentage and
+        // the meter.
         const requestWindow = requestLimit > 0
           ? {
               name: d.model_window?.model ? `Requests / 5h · ${d.model_window.model}` : "Requests / 5h",
               used: truncPct((100 * requestUsed) / requestLimit),
-              amount: requestUsed,
-              limit: requestLimit,
-              unit: "requests",
               aside: true,
               span: FIVE_HOURS / 1000,
-              display: `${requestUsed.toLocaleString("en-US")} / ${requestLimit.toLocaleString("en-US")}`,
+              ...(requestUsed > 0
+                ? { display: `${requestUsed.toLocaleString("en-US")} / ${requestLimit.toLocaleString("en-US")}` }
+                : {}),
               ...(d.model_window?.model ? { models: [d.model_window.model] } : {}),
             }
           : null
