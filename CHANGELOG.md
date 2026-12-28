@@ -2,6 +2,13 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## 0.3.8
+
+- The `Requests / 5h` usage window now keeps its used count in `display`
+  instead of `amount/limit`, so Magpie's Left mode no longer flips it into a
+  remaining count (for example `8,336 / 8,695`). The `used` percentage still
+  drives the meter and the row stays consistent in both Used and Left modes.
+
 ## 0.3.7
 
 - The model picker now verifies catalogue entries against `/v1/models/{id}`
